@@ -37,7 +37,6 @@ function convertLatLonToPosition(lat, lon) {
     const cosRatio = Math.cos(latRad) / Math.cos(centerRad);
 
     // 16:9 画面上で緯度・経度の実距離比率が歪まないように合わせる係数
-    // 経度差(lonSpan)と緯度差(latSpan)の比率、および画面の縦横比(1/VIEWPORT_ASPECT)を反映
     const aspectRatioFix = (latSpan / lonSpan) * (1 / VIEWPORT_ASPECT);
 
     const normX = (lon - MIN_LNG) / lonSpan;
@@ -49,10 +48,20 @@ function convertLatLonToPosition(lat, lon) {
     return { x, y };
 }
 
+// 文字列正規化（表記ゆれ吸収用）
+function normalizeName(str) {
+    if (!str || typeof str !== 'string') return '';
+    return str
+        .replace(/\s+/g, '')
+        .replace(/[‐‑‒–—−ー－]/g, '-')
+        .trim();
+}
+
 // ==========================================
 // 2. stations.csv の読み込みと座標変換
 // ==========================================
 let stations = [];
+const stationIndexByName = new Map();
 
 try {
     const csvPath = path.join(__dirname, 'stations.csv');
@@ -66,14 +75,14 @@ try {
             const cols = line.split(',').map(c => c.trim().replace(/^"|"$/g, ''));
             if (cols.length < 6) return;
 
-            const code = cols[1]; // 観測点コード (例: ABSH01)
-            const name = cols[2]; // 観測点名 (例: 雄武)
+            const code = cols[1];       // 観測点コード (例: ABSH01)
+            const name = cols[2];       // 観測点名 (例: 雄武)
             const lat = parseFloat(cols[4]); // 緯度
             const lon = parseFloat(cols[5]); // 経度
 
             if (code && !isNaN(lat) && !isNaN(lon)) {
                 const pos = convertLatLonToPosition(lat, lon);
-                stations.push({
+                const stationObj = {
                     code: code,
                     name: name || "",
                     lat: lat,
@@ -81,7 +90,16 @@ try {
                     x: parseFloat(pos.x.toFixed(4)),
                     y: parseFloat(pos.y.toFixed(4)),
                     scale: 0
-                });
+                };
+                stations.push(stationObj);
+
+                const norm = normalizeName(name);
+                if (norm) {
+                    if (!stationIndexByName.has(norm)) {
+                        stationIndexByName.set(norm, []);
+                    }
+                    stationIndexByName.get(norm).push(stationObj);
+                }
             }
         });
 
@@ -104,13 +122,72 @@ let latestEEW = {
     time: "--:--"
 };
 
+function convertScaleToString(scale) {
+    switch (scale) {
+        case 10: return "1";
+        case 20: return "2";
+        case 30: return "3";
+        case 40: return "4";
+        case 45: return "5弱";
+        case 50: return "5強";
+        case 55: return "6弱";
+        case 60: return "6強";
+        case 70: return "7";
+        default: return "-";
+    }
+}
+
+// 全観測点の震度を一旦リセット
+function resetStationScales() {
+    for (let i = 0; i < stations.length; i++) {
+        stations[i].scale = 0;
+    }
+}
+
+// P2P地震情報 points 配列から各観測点の scale を更新
+function applyPointsToStations(points) {
+    resetStationScales();
+    if (!Array.isArray(points) || points.length === 0) {
+        return;
+    }
+
+    let matchedCount = 0;
+
+    for (let i = 0; i < points.length; i++) {
+        const pt = points[i];
+        if (!pt || typeof pt.scale !== 'number') continue;
+
+        const pointScale = pt.scale;
+        const pointAddr = normalizeName(pt.addr || '');
+        const pointPref = normalizeName(pt.pref || '');
+
+        // 完全一致または末尾一致で観測点名を照合
+        const candidates = stationIndexByName.get(pointAddr) || [];
+        if (candidates.length > 0) {
+            for (let j = 0; j < candidates.length; j++) {
+                const st = candidates[j];
+                if (pointPref && st.name && !pointAddr.includes(pointPref) && candidates.length > 1) {
+                    continue;
+                }
+                if (pointScale > st.scale) {
+                    st.scale = pointScale;
+                    matchedCount++;
+                }
+            }
+        }
+    }
+
+    console.log(`[観測点震度反映] points件数: ${points.length}, 反映件数: ${matchedCount}`);
+}
+
 async function fetchEarthquakeData() {
     try {
-        const response = await axios.get('https://api.p2pquake.net/v2/history?codes=551,552&limit=1', {
+        const response = await axios.get('https://api.p2pquake.net/v2/history?codes=551,552&limit=5', {
             timeout: 5000
         });
 
-        const latestData = response.data[0];
+        const historyList = Array.isArray(response.data) ? response.data : [];
+        const latestData = historyList[0];
 
         if (latestData) {
             let issueType = "Forecast";
@@ -133,7 +210,7 @@ async function fetchEarthquakeData() {
             if (latestData.earthquake && latestData.earthquake.hypocenter) {
                 magnitude = latestData.earthquake.hypocenter.magnitude;
             }
-            let magStr = (magnitude >= 0) ? magnitude.toFixed(1) : "-";
+            let magStr = (typeof magnitude === 'number' && magnitude >= 0) ? magnitude.toFixed(1) : "-";
 
             let timeStr = "--:--";
             if (latestData.earthquake) {
@@ -148,25 +225,18 @@ async function fetchEarthquakeData() {
                 time: timeStr
             };
 
-            console.log(`[地震情報更新] ${issueType} - 震源: ${epicenterName}, 予想震度: ${intensityStr}`);
+            console.log(`[地震情報更新] ${issueType} - 震源: ${epicenterName}, 最大震度: ${intensityStr}`);
+        }
+
+        // 観測点ごとの震度（points）を持つ最新の地震情報（code === 551）を検索して反映
+        const quakeWithPoints = historyList.find(item => item && item.code === 551 && Array.isArray(item.points) && item.points.length > 0);
+        if (quakeWithPoints) {
+            applyPointsToStations(quakeWithPoints.points);
+        } else {
+            resetStationScales();
         }
     } catch (error) {
         console.error("地震情報の取得に失敗しました:", error.message);
-    }
-}
-
-function convertScaleToString(scale) {
-    switch (scale) {
-        case 10: return "1";
-        case 20: return "2";
-        case 30: return "3";
-        case 40: return "4";
-        case 45: return "5弱";
-        case 50: return "5強";
-        case 55: return "6弱";
-        case 60: return "6強";
-        case 70: return "7";
-        default: return "-";
     }
 }
 
@@ -182,7 +252,11 @@ app.get('/', (req, res) => {
 
 app.get('/api/stations', (req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.json(stations);
+    // stations 配列と latestEEW を同時に返却（Roblox側スクリプトが両方に対応）
+    res.json({
+        stations: stations,
+        eew: latestEEW
+    });
 });
 
 app.get('/api/eew', (req, res) => {
