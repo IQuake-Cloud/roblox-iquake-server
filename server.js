@@ -6,8 +6,8 @@ const path = require('path');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// 地震発生から何ミリ秒間、観測点震度（scale）を保持するか（デフォルト: 30分）
-const STATION_SCALE_TTL_MS = Number(process.env.STATION_SCALE_TTL_MS || 30 * 60 * 1000);
+// リアルタイム震度として扱う最大経過時間（ミリ秒、デフォルト: 60秒）
+const REALTIME_POINT_MAX_AGE_MS = Number(process.env.REALTIME_POINT_MAX_AGE_MS || 60 * 1000);
 
 app.use(express.json());
 
@@ -110,19 +110,6 @@ function rgbToHex(rgb) {
     return `#${toHex(rgb.r)}${toHex(rgb.g)}${toHex(rgb.b)}`;
 }
 
-// 2点間距離（km、Haversine）
-function distanceKm(lat1, lon1, lat2, lon2) {
-    const R = 6371;
-    const toRad = (d) => (d * Math.PI) / 180;
-    const dLat = toRad(lat2 - lat1);
-    const dLon = toRad(lon2 - lon1);
-    const a =
-        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
-        Math.sin(dLon / 2) * Math.sin(dLon / 2);
-    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
 // ==========================================
 // 3. stations.csv の読み込みと座標変換
 // ==========================================
@@ -217,7 +204,7 @@ function loadStationsCsv() {
 loadStationsCsv();
 
 // ==========================================
-// 4. P2P地震情報 API からのリアルタイムデータ取得
+// 4. P2P地震情報 API からのリアルタイムデータ取得（履歴非紐づけ）
 // ==========================================
 let latestEEW = {
     type: "Forecast",
@@ -226,6 +213,7 @@ let latestEEW = {
     magnitude: "-",
     time: "--:--",
     sourceEventTime: null,
+    isLivePoints: false,
     activePointsCount: 0,
     matchedStationsCount: 0
 };
@@ -282,7 +270,6 @@ function findCandidateStations(pointPref, pointAddr) {
 
     if (!normAddr && !strippedAddr) return [];
 
-    // 1. 都道府県 + 完全一致
     if (normPref) {
         const exactPref = stationIndexByPrefAndName.get(`${normPref}:${normAddr}`);
         if (exactPref && exactPref.length > 0) return exactPref;
@@ -291,7 +278,6 @@ function findCandidateStations(pointPref, pointAddr) {
         if (strippedPref && strippedPref.length > 0) return strippedPref;
     }
 
-    // 2. 名称のみの完全一致
     const exactName = stationIndexByName.get(normAddr);
     if (exactName && exactName.length > 0) {
         if (!normPref) return exactName;
@@ -306,7 +292,6 @@ function findCandidateStations(pointPref, pointAddr) {
         if (filtered.length > 0) return filtered;
     }
 
-    // 3. 部分一致（同一都道府県優先、2文字以上）
     const partialMatches = [];
     for (let i = 0; i < stations.length; i++) {
         const st = stations[i];
@@ -328,85 +313,40 @@ function findCandidateStations(pointPref, pointAddr) {
     return partialMatches;
 }
 
-function applyPointsToStations(points, eventTimeIso, hypocenter) {
+function applyRealtimePointsOnly(points, eventTimeIso) {
     resetStationScales();
     if (!Array.isArray(points) || points.length === 0) {
         return 0;
     }
 
     let matchedCount = 0;
-    const unmatchedPoints = [];
     const nowIso = eventTimeIso || new Date().toISOString();
 
     for (let i = 0; i < points.length; i++) {
         const pt = points[i];
         if (!pt || typeof pt.scale !== 'number' || pt.scale <= 0) continue;
 
-        const pointScale = pt.scale;
-        const pointAddr = pt.addr || '';
-        const pointPref = pt.pref || '';
+        const candidates = findCandidateStations(pt.pref || '', pt.addr || '');
+        if (candidates.length === 0) continue;
 
-        const candidates = findCandidateStations(pointPref, pointAddr);
-        if (candidates.length > 0) {
-            for (let j = 0; j < candidates.length; j++) {
-                const st = candidates[j];
-                if (pointScale > st.scale) {
-                    st.scale = pointScale;
-                    st.updatedAt = nowIso;
-                    syncStationColor(st);
-                    matchedCount++;
-                }
-            }
-        } else {
-            unmatchedPoints.push(pt);
-        }
-    }
-
-    // 名前が一致しない point は、震源近傍（または同県最寄り1点）に限定して反映
-    if (unmatchedPoints.length > 0) {
-        const hypoLat = hypocenter && typeof hypocenter.latitude === 'number' ? hypocenter.latitude : null;
-        const hypoLon = hypocenter && typeof hypocenter.longitude === 'number' ? hypocenter.longitude : null;
-
-        for (let i = 0; i < unmatchedPoints.length; i++) {
-            const pt = unmatchedPoints[i];
-            const normPref = normalizePref(pt.pref || '');
-
-            let bestStation = null;
-            let bestScore = Infinity;
-
-            for (let j = 0; j < stations.length; j++) {
-                const st = stations[j];
-                if (st.inactive) continue;
-                if (normPref && st.pref && normalizePref(st.pref) !== normPref) continue;
-
-                let score = 0;
-                if (hypoLat !== null && hypoLon !== null) {
-                    score = distanceKm(hypoLat, hypoLon, st.lat, st.lon);
-                } else {
-                    score = j;
-                }
-
-                if (score < bestScore) {
-                    bestScore = score;
-                    bestStation = st;
-                }
-            }
-
-            if (bestStation && pt.scale > bestStation.scale) {
-                bestStation.scale = pt.scale;
-                bestStation.updatedAt = nowIso;
-                syncStationColor(bestStation);
+        for (let j = 0; j < candidates.length; j++) {
+            const st = candidates[j];
+            if (st.inactive) continue;
+            if (pt.scale > st.scale) {
+                st.scale = pt.scale;
+                st.updatedAt = nowIso;
+                syncStationColor(st);
                 matchedCount++;
             }
         }
     }
 
-    console.log(`[観測点震度反映] points件数: ${points.length}, 反映件数: ${matchedCount}`);
     return matchedCount;
 }
 
 async function fetchEarthquakeData() {
-    const url = 'https://api.p2pquake.net/v2/history?codes=551&limit=10';
+    // 最新の1件のみ取得し、過去履歴との紐づけは行わない
+    const url = 'https://api.p2pquake.net/v2/history?codes=551&limit=1';
     try {
         const response = await axios.get(url, {
             timeout: 8000,
@@ -415,8 +355,8 @@ async function fetchEarthquakeData() {
             }
         });
 
-        const historyList = Array.isArray(response.data) ? response.data : [];
-        const latestData = historyList[0];
+        const list = Array.isArray(response.data) ? response.data : [];
+        const latestData = list[0];
 
         let issueType = "Forecast";
         let epicenterName = "待機中";
@@ -424,60 +364,48 @@ async function fetchEarthquakeData() {
         let magStr = "-";
         let timeStr = "--:--";
         let sourceEventTime = null;
-        let hypocenter = null;
+        let isLivePoints = false;
+        let activePointsCount = 0;
+        let matchedStationsCount = 0;
+
+        // 毎回全観測点を0へリセットしてから、最新イベントが条件を満たす場合のみ反映
+        resetStationScales();
 
         if (latestData) {
             if (latestData.issue && latestData.issue.type === "EmergencyWarning") {
                 issueType = "Warning";
             }
 
-            if (latestData.earthquake && latestData.earthquake.hypocenter) {
-                hypocenter = latestData.earthquake.hypocenter;
-                epicenterName = hypocenter.name || "不明";
+            const hypo = latestData.earthquake && latestData.earthquake.hypocenter;
+            if (hypo) {
+                epicenterName = hypo.name || "不明";
             }
 
-            let maxScale = 0;
-            if (latestData.earthquake) {
-                maxScale = latestData.earthquake.maxScale || 0;
-            }
+            const maxScale = (latestData.earthquake && latestData.earthquake.maxScale) || 0;
             intensityStr = convertScaleToString(maxScale);
 
-            let magnitude = -1;
-            if (hypocenter) {
-                magnitude = hypocenter.magnitude;
-            }
+            const magnitude = hypo ? hypo.magnitude : -1;
             magStr = (typeof magnitude === 'number' && magnitude >= 0) ? magnitude.toFixed(1) : "-";
 
-            if (latestData.earthquake) {
-                timeStr = latestData.earthquake.time || "--:--";
-                sourceEventTime = latestData.earthquake.time || null;
+            const rawTime = (latestData.earthquake && latestData.earthquake.time) || null;
+            timeStr = rawTime || "--:--";
+            sourceEventTime = rawTime;
+
+            const eventTimeMs = parseQuakeTimeMs(latestData);
+            const ageMs = eventTimeMs !== null ? (Date.now() - eventTimeMs) : Infinity;
+            const hasPoints = latestData.code === 551 && Array.isArray(latestData.points) && latestData.points.length > 0;
+
+            if (hasPoints && ageMs <= REALTIME_POINT_MAX_AGE_MS) {
+                activePointsCount = latestData.points.length;
+                const eventTimeIso = eventTimeMs !== null ? new Date(eventTimeMs).toISOString() : new Date().toISOString();
+                matchedStationsCount = applyRealtimePointsOnly(latestData.points, eventTimeIso);
+                isLivePoints = true;
+                console.log(`[リアルタイム震度反映] ${epicenterName} points=${activePointsCount}, matched=${matchedStationsCount}`);
+            } else {
+                console.log(`[リアルタイム震度待機] 過去情報または対象外のため観測点震度を0に維持 (ageMs=${Math.round(ageMs)})`);
             }
 
             console.log(`[地震情報更新] ${issueType} - 震源: ${epicenterName}, 最大震度: ${intensityStr}`);
-        }
-
-        const quakeWithPoints = historyList.find(
-            item => item && item.code === 551 && Array.isArray(item.points) && item.points.length > 0
-        );
-
-        let activePointsCount = 0;
-        let matchedStationsCount = 0;
-
-        if (quakeWithPoints) {
-            activePointsCount = quakeWithPoints.points.length;
-            const eventTimeMs = parseQuakeTimeMs(quakeWithPoints);
-            const isFresh = eventTimeMs === null || (Date.now() - eventTimeMs) <= STATION_SCALE_TTL_MS;
-
-            if (isFresh) {
-                const eventTimeIso = eventTimeMs !== null ? new Date(eventTimeMs).toISOString() : new Date().toISOString();
-                const quakeHypo = (quakeWithPoints.earthquake && quakeWithPoints.earthquake.hypocenter) || hypocenter;
-                matchedStationsCount = applyPointsToStations(quakeWithPoints.points, eventTimeIso, quakeHypo);
-            } else {
-                resetStationScales();
-                console.log(`[観測点震度リセット] 最新の551データがTTL(${STATION_SCALE_TTL_MS}ms)を超過しているためscaleを0に戻しました。`);
-            }
-        } else {
-            resetStationScales();
         }
 
         latestEEW = {
@@ -487,10 +415,12 @@ async function fetchEarthquakeData() {
             magnitude: magStr,
             time: timeStr,
             sourceEventTime: sourceEventTime,
+            isLivePoints: isLivePoints,
             activePointsCount: activePointsCount,
             matchedStationsCount: matchedStationsCount
         };
     } catch (error) {
+        resetStationScales();
         const status = error && error.response ? error.response.status : 'NO_RESPONSE';
         const body = error && error.response && error.response.data ? JSON.stringify(error.response.data).slice(0, 300) : '';
         console.error(`地震情報の取得に失敗しました: status=${status}, message=${error.message}, body=${body}`);
