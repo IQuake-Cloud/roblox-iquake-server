@@ -291,8 +291,9 @@ function applyPointsToStations(points, eventTimeIso) {
 }
 
 async function fetchEarthquakeData() {
+    const url = 'https://api.p2pquake.net/v2/history?codes=551&limit=10';
     try {
-        const response = await axios.get('https://api.p2pquake.net/v2/history?codes=551,552&limit=10', {
+        const response = await axios.get(url, {
             timeout: 5000
         });
 
@@ -334,6 +335,41 @@ async function fetchEarthquakeData() {
 
             console.log(`[地震情報更新] ${issueType} - 震源: ${epicenterName}, 最大震度: ${intensityStr}`);
         }
+
+        const quakeWithPoints = historyList.find(
+            item => item && item.code === 551 && Array.isArray(item.points) && item.points.length > 0
+        );
+
+        let activePointsCount = 0;
+        if (quakeWithPoints) {
+            const eventTimeMs = parseQuakeTimeMs(quakeWithPoints);
+            const isFresh = eventTimeMs === null || (Date.now() - eventTimeMs) <= STATION_SCALE_TTL_MS;
+
+            if (isFresh) {
+                const eventTimeIso = eventTimeMs !== null ? new Date(eventTimeMs).toISOString() : new Date().toISOString();
+                activePointsCount = applyPointsToStations(quakeWithPoints.points, eventTimeIso);
+            } else {
+                resetStationScales();
+                console.log(`[観測点震度リセット] 最新の551データがTTL(${STATION_SCALE_TTL_MS}ms)を超過しているためscaleを0に戻しました。`);
+            }
+        } else {
+            resetStationScales();
+        }
+
+        latestEEW = {
+            type: issueType,
+            epicenter: epicenterName,
+            intensity: intensityStr,
+            magnitude: magStr,
+            time: timeStr,
+            sourceEventTime: sourceEventTime,
+            activePointsCount: activePointsCount
+        };
+    } catch (error) {
+        const status = error.response ? error.response.status : 'NO_RESPONSE';
+        console.error(`地震情報の取得に失敗しました: status=${status}, message=${error.message}`);
+    }
+}
 
         // 観測点ごとの震度（points）を持つ最新の地震情報（code === 551）を検索
         const quakeWithPoints = historyList.find(
