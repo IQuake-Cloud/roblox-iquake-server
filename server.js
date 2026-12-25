@@ -338,6 +338,21 @@ function applyRealtimePointsOnly(points, eventTimeIso) {
                 syncStationColor(st);
                 matchedCount++;
             }
+
+            // 同座標・同一正規化名の観測点（K-NET / KiK-net 重複）にも同じ震度と色を反映
+            const normName = normalizeName(st.name);
+            const normPref = normalizePref(st.pref);
+            for (let k = 0; k < stations.length; k++) {
+                const other = stations[k];
+                if (other === st || other.inactive) continue;
+                const sameCoord = Math.abs(other.lat - st.lat) < 0.002 && Math.abs(other.lon - st.lon) < 0.002;
+                const sameName = normName && normalizeName(other.name) === normName && normalizePref(other.pref) === normPref;
+                if ((sameCoord || sameName) && pt.scale > other.scale) {
+                    other.scale = pt.scale;
+                    other.updatedAt = nowIso;
+                    syncStationColor(other);
+                }
+            }
         }
     }
 
