@@ -6,8 +6,10 @@ const path = require('path');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// リアルタイム震度として扱う最大経過時間（ミリ秒、デフォルト: 60秒）
-const REALTIME_POINT_MAX_AGE_MS = Number(process.env.REALTIME_POINT_MAX_AGE_MS || 60 * 1000);
+// 本当のリアルタイム震度として保持する最大秒数（デフォルト: 120秒）
+const REALTIME_POINT_MAX_AGE_MS = Number(process.env.REALTIME_POINT_MAX_AGE_MS || 120 * 1000);
+// 同期ポーリング間隔（WebSocket補助・デフォルト: 5秒）
+const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 5000);
 
 app.use(express.json());
 
@@ -27,13 +29,10 @@ const MAX_LAT = 50.0;
 const MIN_LNG = 118.0;
 const MAX_LNG = 150.0;
 
-// ▼▼▼【位置と縦横の微調整パラメータ】▼▼▼
 const X_OFFSET = 0.0;
 const Y_OFFSET = 0.0;
 const X_SCALE  = 1.0;
 const Y_SCALE  = 1.0;
-
-// 画面のアスペクト比（16:9 なら 16 / 9）
 const VIEWPORT_ASPECT = 16 / 9;
 
 function convertLatLonToPosition(lat, lon) {
@@ -111,7 +110,7 @@ function rgbToHex(rgb) {
 }
 
 // ==========================================
-// 3. stations.csv の読み込みと座標変換
+// 3. stations.csv の読み込み
 // ==========================================
 let stations = [];
 const stationIndexByName = new Map();
@@ -195,17 +194,19 @@ function loadStationsCsv() {
             }
         });
 
-        console.log(`【サーバー】防災科研CSVの読み込みが完了しました。総観測点数: ${stations.length} 件`);
+        console.log(`【サーバー】防災科研CSV読み込み完了: ${stations.length} 件`);
     } catch (e) {
-        console.error('【エラー】stations.csv の読み込みに失敗しました:', e && e.stack ? e.stack : e);
+        console.error('【エラー】stations.csv 読み込み失敗:', e && e.stack ? e.stack : e);
     }
 }
 
 loadStationsCsv();
 
 // ==========================================
-// 4. P2P地震情報 API からのリアルタイムデータ取得（履歴非紐づけ）
+// 4. リアルタイム震度状態管理（履歴フォールバックなし）
 // ==========================================
+let activeLiveEvent = null; // { id, timeMs, timeIso, epicenter, intensity, magnitude, type, points }
+
 let latestEEW = {
     type: "Forecast",
     epicenter: "待機中",
@@ -215,7 +216,8 @@ let latestEEW = {
     sourceEventTime: null,
     isLivePoints: false,
     activePointsCount: 0,
-    matchedStationsCount: 0
+    matchedStationsCount: 0,
+    streamMode: "polling"
 };
 
 function convertScaleToString(scale) {
@@ -248,10 +250,10 @@ function resetStationScales() {
     }
 }
 
-function parseQuakeTimeMs(quakeItem) {
+function parseQuakeTimeMs(item) {
     const rawTime =
-        (quakeItem && quakeItem.earthquake && quakeItem.earthquake.time) ||
-        (quakeItem && quakeItem.time) ||
+        (item && item.earthquake && item.earthquake.time) ||
+        (item && item.time) ||
         null;
     if (!rawTime || typeof rawTime !== 'string') return null;
 
@@ -313,14 +315,13 @@ function findCandidateStations(pointPref, pointAddr) {
     return partialMatches;
 }
 
-function applyRealtimePointsOnly(points, eventTimeIso) {
+function applyExactLivePoints(points, eventTimeIso) {
     resetStationScales();
     if (!Array.isArray(points) || points.length === 0) {
         return 0;
     }
 
     let matchedCount = 0;
-    const nowIso = eventTimeIso || new Date().toISOString();
 
     for (let i = 0; i < points.length; i++) {
         const pt = points[i];
@@ -334,12 +335,12 @@ function applyRealtimePointsOnly(points, eventTimeIso) {
             if (st.inactive) continue;
             if (pt.scale > st.scale) {
                 st.scale = pt.scale;
-                st.updatedAt = nowIso;
+                st.updatedAt = eventTimeIso;
                 syncStationColor(st);
                 matchedCount++;
             }
 
-            // 同座標・同一正規化名の観測点（K-NET / KiK-net 重複）にも同じ震度と色を反映
+            // K-NET / KiK-net 等の同座標・同名ペアのみ同期
             const normName = normalizeName(st.name);
             const normPref = normalizePref(st.pref);
             for (let k = 0; k < stations.length; k++) {
@@ -349,7 +350,7 @@ function applyRealtimePointsOnly(points, eventTimeIso) {
                 const sameName = normName && normalizeName(other.name) === normName && normalizePref(other.pref) === normPref;
                 if ((sameCoord || sameName) && pt.scale > other.scale) {
                     other.scale = pt.scale;
-                    other.updatedAt = nowIso;
+                    other.updatedAt = eventTimeIso;
                     syncStationColor(other);
                 }
             }
@@ -359,94 +360,162 @@ function applyRealtimePointsOnly(points, eventTimeIso) {
     return matchedCount;
 }
 
-async function fetchEarthquakeData() {
-    // 最新の1件のみ取得し、過去履歴との紐づけは行わない
-    const url = 'https://api.p2pquake.net/v2/history?codes=551&limit=1';
-    try {
-        const response = await axios.get(url, {
-            timeout: 8000,
-            headers: {
-                'User-Agent': 'IQuake-Cloud-Server/1.0'
-            }
-        });
+function ingestRealtimeItem(item, sourceLabel) {
+    if (!item || typeof item !== 'object') return;
 
-        const list = Array.isArray(response.data) ? response.data : [];
-        const latestData = list[0];
+    const issueType = (item.issue && item.issue.type === "EmergencyWarning") ? "Warning" : "Forecast";
+    const hypo = item.earthquake && item.earthquake.hypocenter;
+    const epicenterName = (hypo && hypo.name) || "不明";
+    const maxScale = (item.earthquake && item.earthquake.maxScale) || 0;
+    const intensityStr = convertScaleToString(maxScale);
+    const magnitude = hypo ? hypo.magnitude : -1;
+    const magStr = (typeof magnitude === 'number' && magnitude >= 0) ? magnitude.toFixed(1) : "-";
+    const rawTime = (item.earthquake && item.earthquake.time) || item.time || null;
+    const eventTimeMs = parseQuakeTimeMs(item);
+    const ageMs = eventTimeMs !== null ? (Date.now() - eventTimeMs) : Infinity;
 
-        let issueType = "Forecast";
-        let epicenterName = "待機中";
-        let intensityStr = "-";
-        let magStr = "-";
-        let timeStr = "--:--";
-        let sourceEventTime = null;
-        let isLivePoints = false;
-        let activePointsCount = 0;
-        let matchedStationsCount = 0;
+    const isFresh551 =
+        item.code === 551 &&
+        Array.isArray(item.points) &&
+        item.points.length > 0 &&
+        eventTimeMs !== null &&
+        ageMs <= REALTIME_POINT_MAX_AGE_MS;
 
-        // 毎回全観測点を0へリセットしてから、最新イベントが条件を満たす場合のみ反映
-        resetStationScales();
-
-        if (latestData) {
-            if (latestData.issue && latestData.issue.type === "EmergencyWarning") {
-                issueType = "Warning";
-            }
-
-            const hypo = latestData.earthquake && latestData.earthquake.hypocenter;
-            if (hypo) {
-                epicenterName = hypo.name || "不明";
-            }
-
-            const maxScale = (latestData.earthquake && latestData.earthquake.maxScale) || 0;
-            intensityStr = convertScaleToString(maxScale);
-
-            const magnitude = hypo ? hypo.magnitude : -1;
-            magStr = (typeof magnitude === 'number' && magnitude >= 0) ? magnitude.toFixed(1) : "-";
-
-            const rawTime = (latestData.earthquake && latestData.earthquake.time) || null;
-            timeStr = rawTime || "--:--";
-            sourceEventTime = rawTime;
-
-            const eventTimeMs = parseQuakeTimeMs(latestData);
-            const ageMs = eventTimeMs !== null ? (Date.now() - eventTimeMs) : Infinity;
-            const hasPoints = latestData.code === 551 && Array.isArray(latestData.points) && latestData.points.length > 0;
-
-            if (hasPoints && ageMs <= REALTIME_POINT_MAX_AGE_MS) {
-                activePointsCount = latestData.points.length;
-                const eventTimeIso = eventTimeMs !== null ? new Date(eventTimeMs).toISOString() : new Date().toISOString();
-                matchedStationsCount = applyRealtimePointsOnly(latestData.points, eventTimeIso);
-                isLivePoints = true;
-                console.log(`[リアルタイム震度反映] ${epicenterName} points=${activePointsCount}, matched=${matchedStationsCount}`);
-            } else {
-                console.log(`[リアルタイム震度待機] 過去情報または対象外のため観測点震度を0に維持 (ageMs=${Math.round(ageMs)})`);
-            }
-
-            console.log(`[地震情報更新] ${issueType} - 震源: ${epicenterName}, 最大震度: ${intensityStr}`);
-        }
-
+    if (isFresh551) {
+        const eventTimeIso = new Date(eventTimeMs).toISOString();
+        activeLiveEvent = {
+            id: item.id || rawTime || String(eventTimeMs),
+            timeMs: eventTimeMs,
+            timeIso: eventTimeIso,
+            points: item.points
+        };
+        const matched = applyExactLivePoints(item.points, eventTimeIso);
         latestEEW = {
             type: issueType,
             epicenter: epicenterName,
             intensity: intensityStr,
             magnitude: magStr,
-            time: timeStr,
-            sourceEventTime: sourceEventTime,
-            isLivePoints: isLivePoints,
-            activePointsCount: activePointsCount,
-            matchedStationsCount: matchedStationsCount
+            time: rawTime || "--:--",
+            sourceEventTime: rawTime,
+            isLivePoints: true,
+            activePointsCount: item.points.length,
+            matchedStationsCount: matched,
+            streamMode: latestEEW.streamMode
         };
-    } catch (error) {
+        console.log(`[REALTIME 551:${sourceLabel}] ${epicenterName} points=${item.points.length} matched=${matched}`);
+        return;
+    }
+
+    // 期限切れ・過去イベントは即座に 0 リセット
+    if (activeLiveEvent && (Date.now() - activeLiveEvent.timeMs) > REALTIME_POINT_MAX_AGE_MS) {
+        activeLiveEvent = null;
         resetStationScales();
-        const status = error && error.response ? error.response.status : 'NO_RESPONSE';
-        const body = error && error.response && error.response.data ? JSON.stringify(error.response.data).slice(0, 300) : '';
-        console.error(`地震情報の取得に失敗しました: status=${status}, message=${error.message}, body=${body}`);
+    }
+
+    if (!activeLiveEvent) {
+        resetStationScales();
+        latestEEW = {
+            type: issueType,
+            epicenter: epicenterName,
+            intensity: intensityStr,
+            magnitude: magStr,
+            time: rawTime || "--:--",
+            sourceEventTime: rawTime,
+            isLivePoints: false,
+            activePointsCount: 0,
+            matchedStationsCount: 0,
+            streamMode: latestEEW.streamMode
+        };
     }
 }
 
-setInterval(fetchEarthquakeData, 10000);
-fetchEarthquakeData();
+async function pollLatestOnce() {
+    const url = 'https://api.p2pquake.net/v2/history?codes=551&limit=1';
+    try {
+        const response = await axios.get(url, {
+            timeout: 8000,
+            headers: { 'User-Agent': 'IQuake-Cloud-Server/2.0' }
+        });
+        const list = Array.isArray(response.data) ? response.data : [];
+        if (list[0]) {
+            ingestRealtimeItem(list[0], 'poll');
+        } else {
+            activeLiveEvent = null;
+            resetStationScales();
+        }
+    } catch (error) {
+        const status = error && error.response ? error.response.status : 'NO_RESPONSE';
+        console.error(`【POLL失敗】status=${status} msg=${error.message}`);
+    }
+}
+
+// Node 22+ 標準 WebSocket があればリアルタイムストリーム接続
+function startRealtimeWebSocket() {
+    if (typeof WebSocket !== 'function') {
+        console.log('【WS】グローバル WebSocket 非対応のためポーリングのみで稼働します。');
+        return;
+    }
+
+    let ws = null;
+    let reconnectTimer = null;
+
+    const connect = () => {
+        try {
+            ws = new WebSocket('wss://api.p2pquake.net/v2/ws');
+
+            ws.onopen = () => {
+                latestEEW.streamMode = 'websocket+poll';
+                console.log('【WS】P2P地震情報 WebSocket に接続しました。');
+            };
+
+            ws.onmessage = (event) => {
+                try {
+                    const data = JSON.parse(String(event.data));
+                    if (data && data.code === 551) {
+                        ingestRealtimeItem(data, 'ws');
+                    }
+                } catch (e) {
+                    console.error('【WS】JSONパース失敗:', e.message);
+                }
+            };
+
+            ws.onclose = () => {
+                latestEEW.streamMode = 'polling';
+                if (!reconnectTimer) {
+                    reconnectTimer = setTimeout(() => {
+                        reconnectTimer = null;
+                        connect();
+                    }, 5000);
+                }
+            };
+
+            ws.onerror = () => {
+                // onclose で再接続
+            };
+        } catch (e) {
+            console.error('【WS】接続例外:', e.message);
+        }
+    };
+
+    connect();
+}
+
+setInterval(() => {
+    if (activeLiveEvent && (Date.now() - activeLiveEvent.timeMs) > REALTIME_POINT_MAX_AGE_MS) {
+        activeLiveEvent = null;
+        resetStationScales();
+        latestEEW.isLivePoints = false;
+        latestEEW.activePointsCount = 0;
+        latestEEW.matchedStationsCount = 0;
+    }
+    pollLatestOnce();
+}, POLL_INTERVAL_MS);
+
+pollLatestOnce();
+startRealtimeWebSocket();
 
 // ==========================================
-// 5. APIエンドポイントの設定
+// 5. APIエンドポイント
 // ==========================================
 app.get('/', (req, res) => {
     res.send("IQuake-Cloud Server is running and active!");
@@ -476,9 +545,6 @@ app.get('/api/eew', (req, res) => {
     res.json(latestEEW);
 });
 
-// ==========================================
-// 6. サーバー起動
-// ==========================================
 app.listen(PORT, () => {
     console.log(`IQuake-Cloud 中継サーバーがポート ${PORT} で稼働中`);
 });
