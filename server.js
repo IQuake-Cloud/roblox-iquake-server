@@ -11,6 +11,15 @@ const STATION_SCALE_TTL_MS = Number(process.env.STATION_SCALE_TTL_MS || 30 * 60 
 
 app.use(express.json());
 
+// プロセスが予期せぬ例外で無言終了しないようログ出力
+process.on('uncaughtException', (err) => {
+    console.error('【致命的エラー: uncaughtException】', err && err.stack ? err.stack : err);
+});
+
+process.on('unhandledRejection', (reason) => {
+    console.error('【致命的エラー: unhandledRejection】', reason);
+});
+
 // ==========================================
 // 1. 16:9 広範囲マップ用（実寸の縦横比に合わせる補正）
 // ==========================================
@@ -88,9 +97,18 @@ function addIndex(map, key, stationObj) {
     }
 }
 
-try {
-    const csvPath = path.join(__dirname, 'stations.csv');
-    if (fs.existsSync(csvPath)) {
+function loadStationsCsv() {
+    stations = [];
+    stationIndexByName.clear();
+    stationIndexByPrefAndName.clear();
+
+    try {
+        const csvPath = path.join(__dirname, 'stations.csv');
+        if (!fs.existsSync(csvPath)) {
+            console.warn('【警告】stations.csv が見つかりません。パス:', csvPath);
+            return;
+        }
+
         const rawContent = fs.readFileSync(csvPath, 'utf8');
         const lines = rawContent.split(/\r?\n/);
 
@@ -143,12 +161,12 @@ try {
         });
 
         console.log(`【サーバー】防災科研CSVの読み込みが完了しました。総観測点数: ${stations.length} 件`);
-    } else {
-        console.warn('【警告】stations.csv が見つかりません。');
+    } catch (e) {
+        console.error('【エラー】stations.csv の読み込みに失敗しました:', e && e.stack ? e.stack : e);
     }
-} catch (e) {
-    console.error('【エラー】stations.csv の読み込みに失敗しました:', e);
 }
+
+loadStationsCsv();
 
 // ==========================================
 // 3. P2P地震情報 API からのリアルタイムデータ取得
@@ -294,7 +312,10 @@ async function fetchEarthquakeData() {
     const url = 'https://api.p2pquake.net/v2/history?codes=551&limit=10';
     try {
         const response = await axios.get(url, {
-            timeout: 5000
+            timeout: 8000,
+            headers: {
+                'User-Agent': 'IQuake-Cloud-Server/1.0'
+            }
         });
 
         const historyList = Array.isArray(response.data) ? response.data : [];
@@ -336,41 +357,6 @@ async function fetchEarthquakeData() {
             console.log(`[地震情報更新] ${issueType} - 震源: ${epicenterName}, 最大震度: ${intensityStr}`);
         }
 
-        const quakeWithPoints = historyList.find(
-            item => item && item.code === 551 && Array.isArray(item.points) && item.points.length > 0
-        );
-
-        let activePointsCount = 0;
-        if (quakeWithPoints) {
-            const eventTimeMs = parseQuakeTimeMs(quakeWithPoints);
-            const isFresh = eventTimeMs === null || (Date.now() - eventTimeMs) <= STATION_SCALE_TTL_MS;
-
-            if (isFresh) {
-                const eventTimeIso = eventTimeMs !== null ? new Date(eventTimeMs).toISOString() : new Date().toISOString();
-                activePointsCount = applyPointsToStations(quakeWithPoints.points, eventTimeIso);
-            } else {
-                resetStationScales();
-                console.log(`[観測点震度リセット] 最新の551データがTTL(${STATION_SCALE_TTL_MS}ms)を超過しているためscaleを0に戻しました。`);
-            }
-        } else {
-            resetStationScales();
-        }
-
-        latestEEW = {
-            type: issueType,
-            epicenter: epicenterName,
-            intensity: intensityStr,
-            magnitude: magStr,
-            time: timeStr,
-            sourceEventTime: sourceEventTime,
-            activePointsCount: activePointsCount
-        };
-    } catch (error) {
-        const status = error.response ? error.response.status : 'NO_RESPONSE';
-        console.error(`地震情報の取得に失敗しました: status=${status}, message=${error.message}`);
-    }
-}
-
         // 観測点ごとの震度（points）を持つ最新の地震情報（code === 551）を検索
         const quakeWithPoints = historyList.find(
             item => item && item.code === 551 && Array.isArray(item.points) && item.points.length > 0
@@ -402,7 +388,9 @@ async function fetchEarthquakeData() {
             activePointsCount: activePointsCount
         };
     } catch (error) {
-        console.error("地震情報の取得に失敗しました:", error.message);
+        const status = error && error.response ? error.response.status : 'NO_RESPONSE';
+        const body = error && error.response && error.response.data ? JSON.stringify(error.response.data).slice(0, 300) : '';
+        console.error(`地震情報の取得に失敗しました: status=${status}, message=${error.message}, body=${body}`);
     }
 }
 
