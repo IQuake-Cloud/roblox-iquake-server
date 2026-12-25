@@ -11,7 +11,6 @@ const STATION_SCALE_TTL_MS = Number(process.env.STATION_SCALE_TTL_MS || 30 * 60 
 
 app.use(express.json());
 
-// プロセスが予期せぬ例外で無言終了しないようログ出力
 process.on('uncaughtException', (err) => {
     console.error('【致命的エラー: uncaughtException】', err && err.stack ? err.stack : err);
 });
@@ -38,17 +37,14 @@ const Y_SCALE  = 1.0;
 const VIEWPORT_ASPECT = 16 / 9;
 
 function convertLatLonToPosition(lat, lon) {
-    const latSpan = MAX_LAT - MIN_LAT; // 30.0
-    const lonSpan = MAX_LNG - MIN_LNG; // 32.0
-    const centerLat = (MIN_LAT + MAX_LAT) / 2; // 35.0
+    const latSpan = MAX_LAT - MIN_LAT;
+    const lonSpan = MAX_LNG - MIN_LNG;
+    const centerLat = (MIN_LAT + MAX_LAT) / 2;
 
     const latRad = (lat * Math.PI) / 180;
     const centerRad = (centerLat * Math.PI) / 180;
 
-    // 緯度による経度1度あたりの実距離比（cos補正）
     const cosRatio = Math.cos(latRad) / Math.cos(centerRad);
-
-    // 16:9 画面上で緯度・経度の実距離比率が歪まないように合わせる係数
     const aspectRatioFix = (latSpan / lonSpan) * (1 / VIEWPORT_ASPECT);
 
     const normX = (lon - MIN_LNG) / lonSpan;
@@ -60,7 +56,9 @@ function convertLatLonToPosition(lat, lon) {
     return { x, y };
 }
 
-// 文字列正規化（表記ゆれ・全角半角・行政区画サフィックス吸収用）
+// ==========================================
+// 2. 文字列正規化・震度配色定義
+// ==========================================
 function normalizeName(str) {
     if (!str || typeof str !== 'string') return '';
     return str
@@ -79,8 +77,54 @@ function stripAdministrativeSuffix(name) {
     return normalizeName(name).replace(/(市|区|町|村)$/, '');
 }
 
+// 気象庁震度階級配色（P2P scale 値準拠）
+const SCALE_RGB_TABLE = {
+    0:  { r: 40,  g: 95,  b: 190 }, // 震度0（無感・待機）
+    10: { r: 50,  g: 155, b: 235 }, // 震度1
+    20: { r: 65,  g: 215, b: 125 }, // 震度2
+    30: { r: 245, g: 225, b: 60  }, // 震度3
+    40: { r: 250, g: 165, b: 40  }, // 震度4
+    45: { r: 240, g: 95,  b: 35  }, // 震度5弱
+    50: { r: 215, g: 40,  b: 40  }, // 震度5強
+    55: { r: 170, g: 20,  b: 45  }, // 震度6弱
+    60: { r: 130, g: 20,  b: 110 }, // 震度6強
+    70: { r: 165, g: 85,  b: 220 }  // 震度7
+};
+
+function getColorByScale(scale) {
+    const num = Number(scale) || 0;
+    if (num >= 70) return SCALE_RGB_TABLE[70];
+    if (num >= 60) return SCALE_RGB_TABLE[60];
+    if (num >= 55) return SCALE_RGB_TABLE[55];
+    if (num >= 50) return SCALE_RGB_TABLE[50];
+    if (num >= 45) return SCALE_RGB_TABLE[45];
+    if (num >= 40) return SCALE_RGB_TABLE[40];
+    if (num >= 30) return SCALE_RGB_TABLE[30];
+    if (num >= 20) return SCALE_RGB_TABLE[20];
+    if (num >= 10) return SCALE_RGB_TABLE[10];
+    return SCALE_RGB_TABLE[0];
+}
+
+function rgbToHex(rgb) {
+    const toHex = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0').toUpperCase();
+    return `#${toHex(rgb.r)}${toHex(rgb.g)}${toHex(rgb.b)}`;
+}
+
+// 2点間距離（km、Haversine）
+function distanceKm(lat1, lon1, lat2, lon2) {
+    const R = 6371;
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+        Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
 // ==========================================
-// 2. stations.csv の読み込みと座標変換
+// 3. stations.csv の読み込みと座標変換
 // ==========================================
 let stations = [];
 const stationIndexByName = new Map();
@@ -118,17 +162,18 @@ function loadStationsCsv() {
             const cols = line.split(',').map(c => c.trim().replace(/^"|"$/g, ''));
             if (cols.length < 9) return;
 
-            const network = cols[0];        // K-NET / KiK-net
-            const code = cols[1];           // 観測点コード (例: ABSH01)
-            const name = cols[2];           // 観測点名 (例: 雄武)
-            const romaji = cols[3] || "";   // ローマ字 (例: OMU)
-            const lat = parseFloat(cols[4]); // 緯度
-            const lon = parseFloat(cols[5]); // 経度
-            const pref = cols[8] || "";     // 都道府県名 (例: 北海道)
-            const status = cols[9] || "";   // 機種 / 休止状態
+            const network = cols[0];
+            const code = cols[1];
+            const name = cols[2];
+            const romaji = cols[3] || "";
+            const lat = parseFloat(cols[4]);
+            const lon = parseFloat(cols[5]);
+            const pref = cols[8] || "";
+            const status = cols[9] || "";
 
             if (code && !isNaN(lat) && !isNaN(lon)) {
                 const pos = convertLatLonToPosition(lat, lon);
+                const initRgb = getColorByScale(0);
                 const stationObj = {
                     network: network || "",
                     code: code,
@@ -142,6 +187,9 @@ function loadStationsCsv() {
                     x: parseFloat(pos.x.toFixed(4)),
                     y: parseFloat(pos.y.toFixed(4)),
                     scale: 0,
+                    measuredScale: 0,
+                    colorRgb: { r: initRgb.r, g: initRgb.g, b: initRgb.b },
+                    colorHex: rgbToHex(initRgb),
                     updatedAt: null
                 };
                 stations.push(stationObj);
@@ -169,7 +217,7 @@ function loadStationsCsv() {
 loadStationsCsv();
 
 // ==========================================
-// 3. P2P地震情報 API からのリアルタイムデータ取得
+// 4. P2P地震情報 API からのリアルタイムデータ取得
 // ==========================================
 let latestEEW = {
     type: "Forecast",
@@ -178,7 +226,8 @@ let latestEEW = {
     magnitude: "-",
     time: "--:--",
     sourceEventTime: null,
-    activePointsCount: 0
+    activePointsCount: 0,
+    matchedStationsCount: 0
 };
 
 function convertScaleToString(scale) {
@@ -196,11 +245,18 @@ function convertScaleToString(scale) {
     }
 }
 
-// 全観測点の震度を一旦リセット
+function syncStationColor(stationObj) {
+    const rgb = getColorByScale(stationObj.scale);
+    stationObj.measuredScale = stationObj.scale / 10;
+    stationObj.colorRgb = { r: rgb.r, g: rgb.g, b: rgb.b };
+    stationObj.colorHex = rgbToHex(rgb);
+}
+
 function resetStationScales() {
     for (let i = 0; i < stations.length; i++) {
         stations[i].scale = 0;
         stations[i].updatedAt = null;
+        syncStationColor(stations[i]);
     }
 }
 
@@ -219,7 +275,6 @@ function parseQuakeTimeMs(quakeItem) {
     return isNaN(fallback) ? null : fallback;
 }
 
-// 1つの point に対して候補観測点を検索（都道府県一致を最優先）
 function findCandidateStations(pointPref, pointAddr) {
     const normPref = normalizePref(pointPref);
     const normAddr = normalizeName(pointAddr);
@@ -251,7 +306,7 @@ function findCandidateStations(pointPref, pointAddr) {
         if (filtered.length > 0) return filtered;
     }
 
-    // 3. 住所文字列に観測点名が含まれる／観測点名が住所に含まれる部分一致（誤爆防止のため2文字以上）
+    // 3. 部分一致（同一都道府県優先、2文字以上）
     const partialMatches = [];
     for (let i = 0; i < stations.length; i++) {
         const st = stations[i];
@@ -273,14 +328,14 @@ function findCandidateStations(pointPref, pointAddr) {
     return partialMatches;
 }
 
-// P2P地震情報 points 配列から各観測点の scale を更新
-function applyPointsToStations(points, eventTimeIso) {
+function applyPointsToStations(points, eventTimeIso, hypocenter) {
     resetStationScales();
     if (!Array.isArray(points) || points.length === 0) {
         return 0;
     }
 
     let matchedCount = 0;
+    const unmatchedPoints = [];
     const nowIso = eventTimeIso || new Date().toISOString();
 
     for (let i = 0; i < points.length; i++) {
@@ -298,8 +353,50 @@ function applyPointsToStations(points, eventTimeIso) {
                 if (pointScale > st.scale) {
                     st.scale = pointScale;
                     st.updatedAt = nowIso;
+                    syncStationColor(st);
                     matchedCount++;
                 }
+            }
+        } else {
+            unmatchedPoints.push(pt);
+        }
+    }
+
+    // 名前が一致しない point は、震源近傍（または同県最寄り1点）に限定して反映
+    if (unmatchedPoints.length > 0) {
+        const hypoLat = hypocenter && typeof hypocenter.latitude === 'number' ? hypocenter.latitude : null;
+        const hypoLon = hypocenter && typeof hypocenter.longitude === 'number' ? hypocenter.longitude : null;
+
+        for (let i = 0; i < unmatchedPoints.length; i++) {
+            const pt = unmatchedPoints[i];
+            const normPref = normalizePref(pt.pref || '');
+
+            let bestStation = null;
+            let bestScore = Infinity;
+
+            for (let j = 0; j < stations.length; j++) {
+                const st = stations[j];
+                if (st.inactive) continue;
+                if (normPref && st.pref && normalizePref(st.pref) !== normPref) continue;
+
+                let score = 0;
+                if (hypoLat !== null && hypoLon !== null) {
+                    score = distanceKm(hypoLat, hypoLon, st.lat, st.lon);
+                } else {
+                    score = j;
+                }
+
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestStation = st;
+                }
+            }
+
+            if (bestStation && pt.scale > bestStation.scale) {
+                bestStation.scale = pt.scale;
+                bestStation.updatedAt = nowIso;
+                syncStationColor(bestStation);
+                matchedCount++;
             }
         }
     }
@@ -327,6 +424,7 @@ async function fetchEarthquakeData() {
         let magStr = "-";
         let timeStr = "--:--";
         let sourceEventTime = null;
+        let hypocenter = null;
 
         if (latestData) {
             if (latestData.issue && latestData.issue.type === "EmergencyWarning") {
@@ -334,7 +432,8 @@ async function fetchEarthquakeData() {
             }
 
             if (latestData.earthquake && latestData.earthquake.hypocenter) {
-                epicenterName = latestData.earthquake.hypocenter.name || "不明";
+                hypocenter = latestData.earthquake.hypocenter;
+                epicenterName = hypocenter.name || "不明";
             }
 
             let maxScale = 0;
@@ -344,8 +443,8 @@ async function fetchEarthquakeData() {
             intensityStr = convertScaleToString(maxScale);
 
             let magnitude = -1;
-            if (latestData.earthquake && latestData.earthquake.hypocenter) {
-                magnitude = latestData.earthquake.hypocenter.magnitude;
+            if (hypocenter) {
+                magnitude = hypocenter.magnitude;
             }
             magStr = (typeof magnitude === 'number' && magnitude >= 0) ? magnitude.toFixed(1) : "-";
 
@@ -357,19 +456,22 @@ async function fetchEarthquakeData() {
             console.log(`[地震情報更新] ${issueType} - 震源: ${epicenterName}, 最大震度: ${intensityStr}`);
         }
 
-        // 観測点ごとの震度（points）を持つ最新の地震情報（code === 551）を検索
         const quakeWithPoints = historyList.find(
             item => item && item.code === 551 && Array.isArray(item.points) && item.points.length > 0
         );
 
         let activePointsCount = 0;
+        let matchedStationsCount = 0;
+
         if (quakeWithPoints) {
+            activePointsCount = quakeWithPoints.points.length;
             const eventTimeMs = parseQuakeTimeMs(quakeWithPoints);
             const isFresh = eventTimeMs === null || (Date.now() - eventTimeMs) <= STATION_SCALE_TTL_MS;
 
             if (isFresh) {
                 const eventTimeIso = eventTimeMs !== null ? new Date(eventTimeMs).toISOString() : new Date().toISOString();
-                activePointsCount = applyPointsToStations(quakeWithPoints.points, eventTimeIso);
+                const quakeHypo = (quakeWithPoints.earthquake && quakeWithPoints.earthquake.hypocenter) || hypocenter;
+                matchedStationsCount = applyPointsToStations(quakeWithPoints.points, eventTimeIso, quakeHypo);
             } else {
                 resetStationScales();
                 console.log(`[観測点震度リセット] 最新の551データがTTL(${STATION_SCALE_TTL_MS}ms)を超過しているためscaleを0に戻しました。`);
@@ -385,7 +487,8 @@ async function fetchEarthquakeData() {
             magnitude: magStr,
             time: timeStr,
             sourceEventTime: sourceEventTime,
-            activePointsCount: activePointsCount
+            activePointsCount: activePointsCount,
+            matchedStationsCount: matchedStationsCount
         };
     } catch (error) {
         const status = error && error.response ? error.response.status : 'NO_RESPONSE';
@@ -398,7 +501,7 @@ setInterval(fetchEarthquakeData, 10000);
 fetchEarthquakeData();
 
 // ==========================================
-// 4. APIエンドポイントの設定
+// 5. APIエンドポイントの設定
 // ==========================================
 app.get('/', (req, res) => {
     res.send("IQuake-Cloud Server is running and active!");
@@ -429,7 +532,7 @@ app.get('/api/eew', (req, res) => {
 });
 
 // ==========================================
-// 5. サーバー起動
+// 6. サーバー起動
 // ==========================================
 app.listen(PORT, () => {
     console.log(`IQuake-Cloud 中継サーバーがポート ${PORT} で稼働中`);
