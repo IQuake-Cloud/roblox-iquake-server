@@ -2,61 +2,62 @@ const express = require('express');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// 本当のリアルタイム震度として保持する最大秒数（デフォルト: 120秒）
-const REALTIME_POINT_MAX_AGE_MS = Number(process.env.REALTIME_POINT_MAX_AGE_MS || 120 * 1000);
-// 同期ポーリング間隔（WebSocket補助・デフォルト: 5秒）
-const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 5000);
+const REALTIME_POINT_MAX_AGE_MS = Number(process.env.REALTIME_POINT_MAX_AGE_MS || 180 * 1000);
+const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 6000);
+const ALLOW_TEST_ENDPOINTS = process.env.ALLOW_TEST_ENDPOINTS !== 'false';
 
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 process.on('uncaughtException', (err) => {
-    console.error('【致命的エラー: uncaughtException】', err && err.stack ? err.stack : err);
+    console.error('【uncaughtException】', err && err.stack ? err.stack : err);
 });
 
 process.on('unhandledRejection', (reason) => {
-    console.error('【致命的エラー: unhandledRejection】', reason);
+    console.error('【unhandledRejection】', reason);
 });
 
 // ==========================================
-// 1. 16:9 広範囲マップ用（実寸の縦横比に合わせる補正）
+// 1. 16:9 広範囲マップ座標変換
 // ==========================================
 const MIN_LAT = 20.0;
 const MAX_LAT = 50.0;
 const MIN_LNG = 118.0;
 const MAX_LNG = 150.0;
-
-const X_OFFSET = 0.0;
-const Y_OFFSET = 0.0;
-const X_SCALE  = 1.0;
-const Y_SCALE  = 1.0;
 const VIEWPORT_ASPECT = 16 / 9;
 
 function convertLatLonToPosition(lat, lon) {
+    const nLat = Number(lat);
+    const nLon = Number(lon);
+    if (!Number.isFinite(nLat) || !Number.isFinite(nLon)) {
+        return null;
+    }
+
     const latSpan = MAX_LAT - MIN_LAT;
     const lonSpan = MAX_LNG - MIN_LNG;
     const centerLat = (MIN_LAT + MAX_LAT) / 2;
 
-    const latRad = (lat * Math.PI) / 180;
-    const centerRad = (centerLat * Math.PI) / 180;
-
-    const cosRatio = Math.cos(latRad) / Math.cos(centerRad);
+    const cosRatio = Math.cos((nLat * Math.PI) / 180) / Math.cos((centerLat * Math.PI) / 180);
     const aspectRatioFix = (latSpan / lonSpan) * (1 / VIEWPORT_ASPECT);
 
-    const normX = (lon - MIN_LNG) / lonSpan;
-    const normY = 1.0 - (lat - MIN_LAT) / latSpan;
+    const normX = (nLon - MIN_LNG) / lonSpan;
+    const normY = 1.0 - (nLat - MIN_LAT) / latSpan;
 
-    const x = 0.5 + (normX - 0.5) * cosRatio * aspectRatioFix * X_SCALE + X_OFFSET;
-    const y = 0.5 + (normY - 0.5) * Y_SCALE + Y_OFFSET;
+    const x = 0.5 + (normX - 0.5) * cosRatio * aspectRatioFix;
+    const y = 0.5 + (normY - 0.5);
 
-    return { x, y };
+    return {
+        x: Math.max(0.01, Math.min(0.99, parseFloat(x.toFixed(4)))),
+        y: Math.max(0.01, Math.min(0.99, parseFloat(y.toFixed(4)))),
+    };
 }
 
 // ==========================================
-// 2. 文字列正規化・震度配色定義
+// 2. 文字列正規化・強震モニタ配色
 // ==========================================
 function normalizeName(str) {
     if (!str || typeof str !== 'string') return '';
@@ -68,26 +69,24 @@ function normalizeName(str) {
 }
 
 function normalizePref(pref) {
-    const n = normalizeName(pref);
-    return n.replace(/(都|道|府|県)$/, '');
+    return normalizeName(pref).replace(/(都|道|府|県)$/, '');
 }
 
 function stripAdministrativeSuffix(name) {
     return normalizeName(name).replace(/(市|区|町|村)$/, '');
 }
 
-// 気象庁震度階級配色（P2P scale 値準拠）
 const SCALE_RGB_TABLE = {
-    0:  { r: 40,  g: 95,  b: 190 }, // 震度0（無感・待機）
-    10: { r: 50,  g: 155, b: 235 }, // 震度1
-    20: { r: 65,  g: 215, b: 125 }, // 震度2
-    30: { r: 245, g: 225, b: 60  }, // 震度3
-    40: { r: 250, g: 165, b: 40  }, // 震度4
-    45: { r: 240, g: 95,  b: 35  }, // 震度5弱
-    50: { r: 215, g: 40,  b: 40  }, // 震度5強
-    55: { r: 170, g: 20,  b: 45  }, // 震度6弱
-    60: { r: 130, g: 20,  b: 110 }, // 震度6強
-    70: { r: 165, g: 85,  b: 220 }  // 震度7
+    0:  { r: 20,  g: 42,  b: 92  },
+    10: { r: 0,   g: 128, b: 255 },
+    20: { r: 0,   g: 215, b: 170 },
+    30: { r: 245, g: 255, b: 0   },
+    40: { r: 255, g: 185, b: 0   },
+    45: { r: 255, g: 110, b: 0   },
+    50: { r: 255, g: 30,  b: 0   },
+    55: { r: 210, g: 0,   b: 15  },
+    60: { r: 145, g: 0,   b: 60  },
+    70: { r: 190, g: 0,   b: 160 },
 };
 
 function getColorByScale(scale) {
@@ -109,8 +108,23 @@ function rgbToHex(rgb) {
     return `#${toHex(rgb.r)}${toHex(rgb.g)}${toHex(rgb.b)}`;
 }
 
+function convertScaleToString(scale) {
+    switch (Number(scale) || 0) {
+        case 10: return '1';
+        case 20: return '2';
+        case 30: return '3';
+        case 40: return '4';
+        case 45: return '5弱';
+        case 50: return '5強';
+        case 55: return '6弱';
+        case 60: return '6強';
+        case 70: return '7';
+        default: return '-';
+    }
+}
+
 // ==========================================
-// 3. stations.csv の読み込み
+// 3. stations.csv 読み込み
 // ==========================================
 let stations = [];
 const stationIndexByName = new Map();
@@ -118,13 +132,9 @@ const stationIndexByPrefAndName = new Map();
 
 function addIndex(map, key, stationObj) {
     if (!key) return;
-    if (!map.has(key)) {
-        map.set(key, []);
-    }
+    if (!map.has(key)) map.set(key, []);
     const list = map.get(key);
-    if (!list.includes(stationObj)) {
-        list.push(stationObj);
-    }
+    if (!list.includes(stationObj)) list.push(stationObj);
 }
 
 function loadStationsCsv() {
@@ -132,138 +142,140 @@ function loadStationsCsv() {
     stationIndexByName.clear();
     stationIndexByPrefAndName.clear();
 
-    try {
-        const csvPath = path.join(__dirname, 'stations.csv');
-        if (!fs.existsSync(csvPath)) {
-            console.warn('【警告】stations.csv が見つかりません。パス:', csvPath);
-            return;
-        }
-
-        const rawContent = fs.readFileSync(csvPath, 'utf8');
-        const lines = rawContent.split(/\r?\n/);
-
-        lines.forEach((line) => {
-            if (!line.trim() || line.startsWith('#')) return;
-
-            const cols = line.split(',').map(c => c.trim().replace(/^"|"$/g, ''));
-            if (cols.length < 9) return;
-
-            const network = cols[0];
-            const code = cols[1];
-            const name = cols[2];
-            const romaji = cols[3] || "";
-            const lat = parseFloat(cols[4]);
-            const lon = parseFloat(cols[5]);
-            const pref = cols[8] || "";
-            const status = cols[9] || "";
-
-            if (code && !isNaN(lat) && !isNaN(lon)) {
-                const pos = convertLatLonToPosition(lat, lon);
-                const initRgb = getColorByScale(0);
-                const stationObj = {
-                    network: network || "",
-                    code: code,
-                    name: name || "",
-                    romaji: romaji,
-                    pref: pref,
-                    status: status,
-                    inactive: status.includes('休止'),
-                    lat: lat,
-                    lon: lon,
-                    x: parseFloat(pos.x.toFixed(4)),
-                    y: parseFloat(pos.y.toFixed(4)),
-                    scale: 0,
-                    measuredScale: 0,
-                    colorRgb: { r: initRgb.r, g: initRgb.g, b: initRgb.b },
-                    colorHex: rgbToHex(initRgb),
-                    updatedAt: null
-                };
-                stations.push(stationObj);
-
-                const normName = normalizeName(name);
-                const strippedName = stripAdministrativeSuffix(name);
-                const normPref = normalizePref(pref);
-
-                addIndex(stationIndexByName, normName, stationObj);
-                addIndex(stationIndexByName, strippedName, stationObj);
-
-                if (normPref) {
-                    addIndex(stationIndexByPrefAndName, `${normPref}:${normName}`, stationObj);
-                    addIndex(stationIndexByPrefAndName, `${normPref}:${strippedName}`, stationObj);
-                }
-            }
-        });
-
-        console.log(`【サーバー】防災科研CSV読み込み完了: ${stations.length} 件`);
-    } catch (e) {
-        console.error('【エラー】stations.csv 読み込み失敗:', e && e.stack ? e.stack : e);
+    const csvPath = path.join(__dirname, 'stations.csv');
+    if (!fs.existsSync(csvPath)) {
+        console.warn('【警告】stations.csv が見つかりません:', csvPath);
+        return;
     }
+
+    const lines = fs.readFileSync(csvPath, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+        if (!line.trim() || line.startsWith('#')) continue;
+        const cols = line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+        if (cols.length < 9) continue;
+
+        const network = cols[0] || '';
+        const code = cols[1] || '';
+        const name = cols[2] || '';
+        const romaji = cols[3] || '';
+        const lat = parseFloat(cols[4]);
+        const lon = parseFloat(cols[5]);
+        const pref = cols[8] || '';
+        const status = cols[9] || '';
+
+        if (!code || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        const pos = convertLatLonToPosition(lat, lon);
+        if (!pos) continue;
+
+        const initRgb = getColorByScale(0);
+        const st = {
+            network,
+            code,
+            name,
+            romaji,
+            pref,
+            status,
+            inactive: status.includes('休止'),
+            lat,
+            lon,
+            x: pos.x,
+            y: pos.y,
+            scale: 0,
+            measuredScale: null,
+            sourceType: 'none',
+            colorRgb: { ...initRgb },
+            colorHex: rgbToHex(initRgb),
+            updatedAt: null,
+        };
+        stations.push(st);
+
+        const normName = normalizeName(name);
+        const strippedName = stripAdministrativeSuffix(name);
+        const normPref = normalizePref(pref);
+
+        addIndex(stationIndexByName, normName, st);
+        addIndex(stationIndexByName, strippedName, st);
+        if (normPref) {
+            addIndex(stationIndexByPrefAndName, `${normPref}:${normName}`, st);
+            addIndex(stationIndexByPrefAndName, `${normPref}:${strippedName}`, st);
+        }
+    }
+
+    console.log(`【無料中継】stations.csv 読み込み完了: ${stations.length} 件`);
 }
 
 loadStationsCsv();
 
 // ==========================================
-// 4. リアルタイム震度状態管理（履歴フォールバックなし）
+// 4. 状態管理（P2P 551 実測照合 + 署名差分）
 // ==========================================
-let activeLiveEvent = null; // { id, timeMs, timeIso, epicenter, intensity, magnitude, type, points }
+let activeEventExpiresAt = 0;
 let testOverrideUntilMs = 0;
+let currentSignature = '';
 
 let latestEEW = {
-    type: "Forecast",
-    epicenter: "待機中",
-    intensity: "-",
-    magnitude: "-",
-    time: "--:--",
+    quakeId: null,
+    type: 'Forecast',
+    report: '',
+    epicenter: '待機中',
+    intensity: '-',
+    magnitude: '-',
+    depthKm: null,
+    lat: null,
+    lon: null,
+    time: '--:--',
     sourceEventTime: null,
+    x: null,
+    y: null,
     isLivePoints: false,
     activePointsCount: 0,
     matchedStationsCount: 0,
-    streamMode: "polling"
+    unmatchedPointsCount: 0,
+    tier: 'free-p2p-551',
 };
 
-function convertScaleToString(scale) {
-    switch (scale) {
-        case 10: return "1";
-        case 20: return "2";
-        case 30: return "3";
-        case 40: return "4";
-        case 45: return "5弱";
-        case 50: return "5強";
-        case 55: return "6弱";
-        case 60: return "6強";
-        case 70: return "7";
-        default: return "-";
-    }
-}
-
-function syncStationColor(stationObj) {
-    const rgb = getColorByScale(stationObj.scale);
-    stationObj.measuredScale = stationObj.scale / 10;
-    stationObj.colorRgb = { r: rgb.r, g: rgb.g, b: rgb.b };
-    stationObj.colorHex = rgbToHex(rgb);
+function syncStationColor(st, sourceType) {
+    const rgb = getColorByScale(st.scale);
+    st.sourceType = sourceType || (st.scale > 0 ? 'jma_551' : 'none');
+    st.measuredScale = null; // 551は階級値なので小数計測震度を捏造しない
+    st.colorRgb = { ...rgb };
+    st.colorHex = rgbToHex(rgb);
 }
 
 function resetStationScales() {
     for (let i = 0; i < stations.length; i++) {
-        stations[i].scale = 0;
-        stations[i].updatedAt = null;
-        syncStationColor(stations[i]);
+        const st = stations[i];
+        st.scale = 0;
+        st.measuredScale = null;
+        st.sourceType = 'none';
+        st.updatedAt = null;
+        const rgb = getColorByScale(0);
+        st.colorRgb = { ...rgb };
+        st.colorHex = rgbToHex(rgb);
     }
 }
 
-function parseQuakeTimeMs(item) {
-    const rawTime =
-        (item && item.earthquake && item.earthquake.time) ||
-        (item && item.time) ||
-        null;
-    if (!rawTime || typeof rawTime !== 'string') return null;
-
-    const normalized = rawTime.includes('T') ? rawTime : rawTime.replace(/\//g, '-').replace(' ', 'T');
-    const parsed = Date.parse(normalized);
-    if (!isNaN(parsed)) return parsed;
-
-    const fallback = Date.parse(rawTime);
-    return isNaN(fallback) ? null : fallback;
+function clearLatestEEW() {
+    latestEEW = {
+        quakeId: null,
+        type: 'Forecast',
+        report: '',
+        epicenter: '待機中',
+        intensity: '-',
+        magnitude: '-',
+        depthKm: null,
+        lat: null,
+        lon: null,
+        time: '--:--',
+        sourceEventTime: null,
+        x: null,
+        y: null,
+        isLivePoints: false,
+        activePointsCount: 0,
+        matchedStationsCount: 0,
+        unmatchedPointsCount: 0,
+        tier: 'free-p2p-551',
+    };
 }
 
 function findCandidateStations(pointPref, pointAddr) {
@@ -271,325 +283,286 @@ function findCandidateStations(pointPref, pointAddr) {
     const normAddr = normalizeName(pointAddr);
     const strippedAddr = stripAdministrativeSuffix(pointAddr);
 
-    if (!normAddr && !strippedAddr) return [];
-
     if (normPref) {
         const exactPref = stationIndexByPrefAndName.get(`${normPref}:${normAddr}`);
-        if (exactPref && exactPref.length > 0) return exactPref;
-
+        if (exactPref && exactPref.length) return exactPref;
         const strippedPref = stationIndexByPrefAndName.get(`${normPref}:${strippedAddr}`);
-        if (strippedPref && strippedPref.length > 0) return strippedPref;
+        if (strippedPref && strippedPref.length) return strippedPref;
     }
 
     const exactName = stationIndexByName.get(normAddr);
-    if (exactName && exactName.length > 0) {
+    if (exactName && exactName.length) {
         if (!normPref) return exactName;
-        const filtered = exactName.filter(st => !st.pref || normalizePref(st.pref) === normPref);
-        if (filtered.length > 0) return filtered;
+        const filtered = exactName.filter((st) => !st.pref || normalizePref(st.pref) === normPref);
+        if (filtered.length) return filtered;
     }
 
     const strippedName = stationIndexByName.get(strippedAddr);
-    if (strippedName && strippedName.length > 0) {
+    if (strippedName && strippedName.length) {
         if (!normPref) return strippedName;
-        const filtered = strippedName.filter(st => !st.pref || normalizePref(st.pref) === normPref);
-        if (filtered.length > 0) return filtered;
+        const filtered = strippedName.filter((st) => !st.pref || normalizePref(st.pref) === normPref);
+        if (filtered.length) return filtered;
     }
 
-    const partialMatches = [];
+    return [];
+}
+
+function recomputeSignature() {
+    const active = [];
     for (let i = 0; i < stations.length; i++) {
         const st = stations[i];
-        if (normPref && st.pref && normalizePref(st.pref) !== normPref) continue;
-
-        const stNorm = normalizeName(st.name);
-        const stStripped = stripAdministrativeSuffix(st.name);
-        if (stNorm.length < 2 && stStripped.length < 2) continue;
-
-        const hit =
-            (stNorm.length >= 2 && (normAddr.includes(stNorm) || stNorm.includes(normAddr))) ||
-            (stStripped.length >= 2 && (strippedAddr.includes(stStripped) || stStripped.includes(strippedAddr)));
-
-        if (hit) {
-            partialMatches.push(st);
+        if (st.scale > 0) {
+            active.push(`${st.network}:${st.code}=${st.scale}:${st.sourceType}`);
         }
     }
-
-    return partialMatches;
+    active.sort();
+    const rawSig = [
+        latestEEW.quakeId || '',
+        latestEEW.x ?? '',
+        latestEEW.y ?? '',
+        latestEEW.intensity,
+        latestEEW.tier,
+        latestEEW.isLivePoints ? 1 : 0,
+        active.join(','),
+    ].join('|');
+    currentSignature = crypto.createHash('sha1').update(rawSig).digest('hex').slice(0, 12);
 }
 
-function applyExactLivePoints(points, eventTimeIso) {
-    resetStationScales();
-    if (!Array.isArray(points) || points.length === 0) {
-        return 0;
-    }
-
-    let matchedCount = 0;
-
-    for (let i = 0; i < points.length; i++) {
-        const pt = points[i];
-        if (!pt || typeof pt.scale !== 'number' || pt.scale <= 0) continue;
-
-        const candidates = findCandidateStations(pt.pref || '', pt.addr || '');
-        if (candidates.length === 0) continue;
-
-        for (let j = 0; j < candidates.length; j++) {
-            const st = candidates[j];
-            if (st.inactive) continue;
-            if (pt.scale > st.scale) {
-                st.scale = pt.scale;
-                st.updatedAt = eventTimeIso;
-                syncStationColor(st);
-                matchedCount++;
-            }
-
-            // K-NET / KiK-net 等の同座標・同名ペアのみ同期
-            const normName = normalizeName(st.name);
-            const normPref = normalizePref(st.pref);
-            for (let k = 0; k < stations.length; k++) {
-                const other = stations[k];
-                if (other === st || other.inactive) continue;
-                const sameCoord = Math.abs(other.lat - st.lat) < 0.002 && Math.abs(other.lon - st.lon) < 0.002;
-                const sameName = normName && normalizeName(other.name) === normName && normalizePref(other.pref) === normPref;
-                if ((sameCoord || sameName) && pt.scale > other.scale) {
-                    other.scale = pt.scale;
-                    other.updatedAt = eventTimeIso;
-                    syncStationColor(other);
-                }
-            }
-        }
-    }
-
-    return matchedCount;
+function parseQuakeTimeMs(item) {
+    const raw = (item && item.earthquake && item.earthquake.time) || (item && item.time) || null;
+    if (!raw || typeof raw !== 'string') return null;
+    const normalized = raw.includes('T') ? raw : raw.replace(/\//g, '-').replace(' ', 'T');
+    const ms = Date.parse(normalized);
+    return Number.isNaN(ms) ? null : ms;
 }
 
-function ingestRealtimeItem(item, sourceLabel) {
+function ingestP2p551(item, sourceLabel) {
     if (Date.now() < testOverrideUntilMs) return;
-    if (!item || typeof item !== 'object') return;
+    if (!item || item.code !== 551) return;
 
-    const issueType = (item.issue && item.issue.type === "EmergencyWarning") ? "Warning" : "Forecast";
-    const hypo = item.earthquake && item.earthquake.hypocenter;
-    const epicenterName = (hypo && hypo.name) || "不明";
-    const maxScale = (item.earthquake && item.earthquake.maxScale) || 0;
-    const intensityStr = convertScaleToString(maxScale);
-    const magnitude = hypo ? hypo.magnitude : -1;
-    const magStr = (typeof magnitude === 'number' && magnitude >= 0) ? magnitude.toFixed(1) : "-";
-    const rawTime = (item.earthquake && item.earthquake.time) || item.time || null;
+    const issue = item.issue || {};
+    const eq = item.earthquake || {};
+    const hypo = eq.hypocenter || {};
+
+    const issueType = issue.type === 'EmergencyWarning' ? 'Warning' : 'Forecast';
+    const serial = issue.serial ? `第${issue.serial}報` : '';
+    const epicenter = hypo.name || '不明';
+    const maxScale = eq.maxScale || 0;
+    const mag = typeof hypo.magnitude === 'number' && hypo.magnitude >= 0 ? hypo.magnitude.toFixed(1) : '-';
+    const depthKm = typeof hypo.depth === 'number' && hypo.depth >= 0 ? hypo.depth : null;
+    const rawTime = eq.time || item.time || null;
     const eventTimeMs = parseQuakeTimeMs(item);
-    const ageMs = eventTimeMs !== null ? (Date.now() - eventTimeMs) : Infinity;
+    const ageMs = eventTimeMs !== null ? Date.now() - eventTimeMs : Infinity;
 
-    const isFresh551 =
-        item.code === 551 &&
+    const originPos = convertLatLonToPosition(hypo.latitude, hypo.longitude);
+    const quakeId = String(item.id || rawTime || epicenter);
+
+    const isFresh =
         Array.isArray(item.points) &&
         item.points.length > 0 &&
         eventTimeMs !== null &&
         ageMs <= REALTIME_POINT_MAX_AGE_MS;
 
-    if (isFresh551) {
-        const eventTimeIso = new Date(eventTimeMs).toISOString();
-        activeLiveEvent = {
-            id: item.id || rawTime || String(eventTimeMs),
-            timeMs: eventTimeMs,
-            timeIso: eventTimeIso,
-            points: item.points
-        };
-        const matched = applyExactLivePoints(item.points, eventTimeIso);
+    resetStationScales();
+    let matched = 0;
+    let unmatched = 0;
+
+    if (isFresh) {
+        const iso = new Date(eventTimeMs).toISOString();
+        activeEventExpiresAt = Date.now() + REALTIME_POINT_MAX_AGE_MS;
+
+        for (const pt of item.points) {
+            if (!pt || typeof pt.scale !== 'number' || pt.scale <= 0) continue;
+            const candidates = findCandidateStations(pt.pref || '', pt.addr || '');
+            if (!candidates.length) {
+                unmatched++;
+                continue;
+            }
+            let hit = false;
+            for (const st of candidates) {
+                if (st.inactive) continue;
+                if (pt.scale > st.scale) {
+                    st.scale = pt.scale;
+                    st.updatedAt = iso;
+                    syncStationColor(st, 'jma_551');
+                    matched++;
+                    hit = true;
+                }
+            }
+            if (!hit) unmatched++;
+        }
+
         latestEEW = {
+            quakeId,
             type: issueType,
-            epicenter: epicenterName,
-            intensity: intensityStr,
-            magnitude: magStr,
-            time: rawTime || "--:--",
+            report: serial,
+            epicenter,
+            intensity: convertScaleToString(maxScale),
+            magnitude: mag,
+            depthKm,
+            lat: Number.isFinite(Number(hypo.latitude)) ? Number(hypo.latitude) : null,
+            lon: Number.isFinite(Number(hypo.longitude)) ? Number(hypo.longitude) : null,
+            time: rawTime || '--:--',
             sourceEventTime: rawTime,
+            x: originPos ? originPos.x : null,
+            y: originPos ? originPos.y : null,
             isLivePoints: true,
             activePointsCount: item.points.length,
             matchedStationsCount: matched,
-            streamMode: latestEEW.streamMode
+            unmatchedPointsCount: unmatched,
+            tier: 'free-p2p-551',
         };
-        console.log(`[REALTIME 551:${sourceLabel}] ${epicenterName} points=${item.points.length} matched=${matched}`);
-        return;
+        console.log(`[P2P-551:${sourceLabel}] ${epicenter} (${hypo.latitude},${hypo.longitude}) matched=${matched}`);
+    } else {
+        clearLatestEEW();
     }
 
-    // 期限切れ・過去イベントは即座に 0 リセット
-    if (activeLiveEvent && (Date.now() - activeLiveEvent.timeMs) > REALTIME_POINT_MAX_AGE_MS) {
-        activeLiveEvent = null;
-        resetStationScales();
-    }
-
-    if (!activeLiveEvent) {
-        resetStationScales();
-        latestEEW = {
-            type: issueType,
-            epicenter: epicenterName,
-            intensity: intensityStr,
-            magnitude: magStr,
-            time: rawTime || "--:--",
-            sourceEventTime: rawTime,
-            isLivePoints: false,
-            activePointsCount: 0,
-            matchedStationsCount: 0,
-            streamMode: latestEEW.streamMode
-        };
-    }
+    recomputeSignature();
 }
 
-async function pollLatestOnce() {
+async function pollP2pOnce() {
     if (Date.now() < testOverrideUntilMs) return;
-    const url = 'https://api.p2pquake.net/v2/history?codes=551&limit=1';
     try {
-        const response = await axios.get(url, {
+        const res = await axios.get('https://api.p2pquake.net/v2/history?codes=551&limit=1', {
             timeout: 8000,
-            headers: { 'User-Agent': 'IQuake-Cloud-Server/2.0' }
+            headers: { 'User-Agent': 'IQuake-Free-Relay/1.0' },
         });
-        const list = Array.isArray(response.data) ? response.data : [];
+        const list = Array.isArray(res.data) ? res.data : [];
         if (list[0]) {
-            ingestRealtimeItem(list[0], 'poll');
-        } else {
-            activeLiveEvent = null;
-            resetStationScales();
+            ingestP2p551(list[0], 'poll');
         }
-    } catch (error) {
-        const status = error && error.response ? error.response.status : 'NO_RESPONSE';
-        console.error(`【POLL失敗】status=${status} msg=${error.message}`);
+    } catch (err) {
+        console.error('[P2P-POLL]', err.message);
     }
 }
 
-// Node 22+ 標準 WebSocket があればリアルタイムストリーム接続
-function startRealtimeWebSocket() {
-    if (typeof WebSocket !== 'function') {
-        console.log('【WS】グローバル WebSocket 非対応のためポーリングのみで稼働します。');
-        return;
-    }
-
-    let ws = null;
-    let reconnectTimer = null;
-
+function startP2pWebSocket() {
+    if (typeof WebSocket !== 'function') return;
     const connect = () => {
         try {
-            ws = new WebSocket('wss://api.p2pquake.net/v2/ws');
-
-            ws.onopen = () => {
-                latestEEW.streamMode = 'websocket+poll';
-                console.log('【WS】P2P地震情報 WebSocket に接続しました。');
-            };
-
-            ws.onmessage = (event) => {
+            const ws = new WebSocket('wss://api.p2pquake.net/v2/ws');
+            ws.onmessage = (ev) => {
                 try {
-                    const data = JSON.parse(String(event.data));
-                    if (data && data.code === 551) {
-                        ingestRealtimeItem(data, 'ws');
-                    }
-                } catch (e) {
-                    console.error('【WS】JSONパース失敗:', e.message);
-                }
+                    const data = JSON.parse(String(ev.data));
+                    if (data && data.code === 551) ingestP2p551(data, 'ws');
+                } catch (_) {}
             };
-
-            ws.onclose = () => {
-                latestEEW.streamMode = 'polling';
-                if (!reconnectTimer) {
-                    reconnectTimer = setTimeout(() => {
-                        reconnectTimer = null;
-                        connect();
-                    }, 5000);
-                }
-            };
-
-            ws.onerror = () => {
-                // onclose で再接続
-            };
-        } catch (e) {
-            console.error('【WS】接続例外:', e.message);
-        }
+            ws.onclose = () => setTimeout(connect, 8000);
+            ws.onerror = () => {};
+        } catch (_) {}
     };
-
     connect();
 }
 
 setInterval(() => {
-    if (Date.now() >= testOverrideUntilMs && activeLiveEvent && (Date.now() - activeLiveEvent.timeMs) > REALTIME_POINT_MAX_AGE_MS) {
-        activeLiveEvent = null;
+    if (Date.now() >= testOverrideUntilMs && activeEventExpiresAt > 0 && Date.now() > activeEventExpiresAt) {
+        activeEventExpiresAt = 0;
         resetStationScales();
-        latestEEW.isLivePoints = false;
-        latestEEW.activePointsCount = 0;
-        latestEEW.matchedStationsCount = 0;
+        clearLatestEEW();
+        recomputeSignature();
     }
-    pollLatestOnce();
+    pollP2pOnce();
 }, POLL_INTERVAL_MS);
 
-pollLatestOnce();
-startRealtimeWebSocket();
+pollP2pOnce();
+startP2pWebSocket();
 
 // ==========================================
-// 5. APIエンドポイント
+// 5. HTTP エンドポイント
 // ==========================================
 app.get('/', (req, res) => {
-    res.send("IQuake-Cloud Server is running and active!");
+    res.json({
+        ok: true,
+        tier: 'free-p2p-551',
+        stationsLoaded: stations.length,
+        signature: currentSignature,
+        eew: latestEEW,
+    });
 });
 
 app.get('/api/stations', (req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     const activeOnly = req.query.activeOnly === 'true';
-    const includeInactive = req.query.includeInactive === 'true';
-
-    let payloadStations = stations;
-    if (!includeInactive) {
-        payloadStations = payloadStations.filter(st => !st.inactive);
-    }
-    if (activeOnly) {
-        payloadStations = payloadStations.filter(st => st.scale > 0);
-    }
+    const list = activeOnly
+        ? stations.filter((st) => !st.inactive && st.scale > 0)
+        : stations.filter((st) => !st.inactive);
 
     res.json({
-        stations: payloadStations,
-        eew: latestEEW
+        signature: currentSignature,
+        eew: latestEEW,
+        stations: list,
     });
 });
 
-app.get('/api/eew', (req, res) => {
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.json(latestEEW);
-});
-
-// テスト用: 指定秒数だけ観測点に震度色を強制反映（?scale=50&count=50&seconds=60）
+// 任意の震源座標・震度でシミュレーション確認（例: /api/test-quake?epicenter=紀伊水道&lat=33.8&lon=135.1&scale=45&magnitude=6.1&report=第12報）
 app.get('/api/test-quake', (req, res) => {
-    const scale = Number(req.query.scale || 50);
-    const count = Math.max(1, Math.min(stations.length, Number(req.query.count || 50)));
-    const seconds = Math.max(10, Math.min(300, Number(req.query.seconds || 60)));
+    if (!ALLOW_TEST_ENDPOINTS) return res.status(403).json({ ok: false });
+
+    const scale = Number(req.query.scale || 40);
+    const lat = Number(req.query.lat);
+    const lon = Number(req.query.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        return res.status(400).json({ ok: false, error: 'lat と lon をクエリで指定してください' });
+    }
+
+    const epicenter = String(req.query.epicenter || 'テスト震源');
+    const report = String(req.query.report || 'テスト報');
+    const magnitude = String(req.query.magnitude || '5.5');
+    const depthKm = Number.isFinite(Number(req.query.depth)) ? Number(req.query.depth) : 30;
+    const seconds = Math.max(15, Math.min(180, Number(req.query.seconds || 60)));
 
     resetStationScales();
     let applied = 0;
-    for (let i = 0; i < stations.length && applied < count; i++) {
-        if (stations[i].inactive) continue;
-        stations[i].scale = scale;
-        stations[i].updatedAt = new Date().toISOString();
-        syncStationColor(stations[i]);
-        applied++;
+    for (const st of stations) {
+        if (st.inactive) continue;
+        const dist = Math.hypot(st.lat - lat, st.lon - lon);
+        if (dist <= 3.5) {
+            const s = dist < 1.2 ? scale : dist < 2.2 ? Math.max(10, scale - 10) : 20;
+            st.scale = s;
+            st.updatedAt = new Date().toISOString();
+            syncStationColor(st, 'simulation_test');
+            applied++;
+        }
     }
 
+    const originPos = convertLatLonToPosition(lat, lon);
     testOverrideUntilMs = Date.now() + seconds * 1000;
+    const nowIso = new Date().toISOString();
+
     latestEEW = {
-        type: scale >= 50 ? "Warning" : "Forecast",
-        epicenter: "テスト震源",
+        quakeId: `test-${lat.toFixed(2)}-${lon.toFixed(2)}-${Date.now()}`,
+        type: scale >= 50 ? 'Warning' : 'Forecast',
+        report,
+        epicenter,
         intensity: convertScaleToString(scale),
-        magnitude: "6.2",
-        time: new Date().toISOString(),
-        sourceEventTime: new Date().toISOString(),
+        magnitude,
+        depthKm,
+        lat,
+        lon,
+        time: nowIso,
+        sourceEventTime: nowIso,
+        x: originPos ? originPos.x : null,
+        y: originPos ? originPos.y : null,
         isLivePoints: true,
         activePointsCount: applied,
         matchedStationsCount: applied,
-        streamMode: "test-override"
+        unmatchedPointsCount: 0,
+        tier: 'simulation-test',
     };
 
-    res.json({ ok: true, applied, scale, seconds });
+    recomputeSignature();
+    res.json({ ok: true, epicenter, lat, lon, applied, signature: currentSignature });
 });
 
 app.get('/api/test-clear', (req, res) => {
+    if (!ALLOW_TEST_ENDPOINTS) return res.status(403).json({ ok: false });
     testOverrideUntilMs = 0;
     resetStationScales();
-    latestEEW.isLivePoints = false;
-    latestEEW.activePointsCount = 0;
-    latestEEW.matchedStationsCount = 0;
-    res.json({ ok: true });
+    clearLatestEEW();
+    recomputeSignature();
+    res.json({ ok: true, signature: currentSignature });
 });
 
 app.listen(PORT, () => {
-    console.log(`IQuake-Cloud 中継サーバーがポート ${PORT} で稼働中`);
+    console.log(`Free P2P-551 Relay running on ${PORT}`);
 });
