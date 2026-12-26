@@ -10,6 +10,7 @@ const PORT = process.env.PORT || 3000;
 const REALTIME_POINT_MAX_AGE_MS = Number(process.env.REALTIME_POINT_MAX_AGE_MS || 180 * 1000);
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 6000);
 const ALLOW_TEST_ENDPOINTS = process.env.ALLOW_TEST_ENDPOINTS !== 'false';
+const MAX_HISTORY_ITEMS = 10;
 
 app.use(express.json({ limit: '2mb' }));
 
@@ -207,11 +208,12 @@ function loadStationsCsv() {
 loadStationsCsv();
 
 // ==========================================
-// 4. 状態管理（P2P 551 実測照合 + 署名差分）
+// 4. 状態管理（P2P 551 実測照合 + 過去履歴 + 署名差分）
 // ==========================================
 let activeEventExpiresAt = 0;
 let testOverrideUntilMs = 0;
 let currentSignature = '';
+let recentHistory = [];
 
 let latestEEW = {
     quakeId: null,
@@ -237,7 +239,7 @@ let latestEEW = {
 function syncStationColor(st, sourceType) {
     const rgb = getColorByScale(st.scale);
     st.sourceType = sourceType || (st.scale > 0 ? 'jma_551' : 'none');
-    st.measuredScale = null; // 551は階級値なので小数計測震度を捏造しない
+    st.measuredScale = null;
     st.colorRgb = { ...rgb };
     st.colorHex = rgbToHex(rgb);
 }
@@ -307,6 +309,15 @@ function findCandidateStations(pointPref, pointAddr) {
     return [];
 }
 
+function upsertHistoryEntry(entry) {
+    if (!entry || !entry.quakeId) return;
+    recentHistory = recentHistory.filter((h) => h.quakeId !== entry.quakeId);
+    recentHistory.unshift(entry);
+    if (recentHistory.length > MAX_HISTORY_ITEMS) {
+        recentHistory = recentHistory.slice(0, MAX_HISTORY_ITEMS);
+    }
+}
+
 function recomputeSignature() {
     const active = [];
     for (let i = 0; i < stations.length; i++) {
@@ -316,6 +327,7 @@ function recomputeSignature() {
         }
     }
     active.sort();
+    const historySig = recentHistory.map((h) => `${h.quakeId}:${h.intensity}`).join(';');
     const rawSig = [
         latestEEW.quakeId || '',
         latestEEW.x ?? '',
@@ -324,6 +336,7 @@ function recomputeSignature() {
         latestEEW.tier,
         latestEEW.isLivePoints ? 1 : 0,
         active.join(','),
+        historySig,
     ].join('|');
     currentSignature = crypto.createHash('sha1').update(rawSig).digest('hex').slice(0, 12);
 }
@@ -337,7 +350,6 @@ function parseQuakeTimeMs(item) {
 }
 
 function ingestP2p551(item, sourceLabel) {
-    if (Date.now() < testOverrideUntilMs) return;
     if (!item || item.code !== 551) return;
 
     const issue = item.issue || {};
@@ -356,6 +368,47 @@ function ingestP2p551(item, sourceLabel) {
 
     const originPos = convertLatLonToPosition(hypo.latitude, hypo.longitude);
     const quakeId = String(item.id || rawTime || epicenter);
+
+    // 過去履歴には実発表イベントを保存（最大10件）
+    const compactPoints = [];
+    if (Array.isArray(item.points)) {
+        for (const pt of item.points) {
+            if (!pt || typeof pt.scale !== 'number' || pt.scale <= 0) continue;
+            const candidates = findCandidateStations(pt.pref || '', pt.addr || '');
+            for (const st of candidates) {
+                if (st.inactive) continue;
+                compactPoints.push({
+                    network: st.network,
+                    code: st.code,
+                    x: st.x,
+                    y: st.y,
+                    scale: pt.scale,
+                    sourceType: 'jma_551',
+                });
+            }
+        }
+    }
+
+    if (epicenter !== '待機中' && (maxScale > 0 || compactPoints.length > 0)) {
+        upsertHistoryEntry({
+            quakeId,
+            type: issueType,
+            report: serial,
+            epicenter,
+            intensity: convertScaleToString(maxScale),
+            magnitude: mag,
+            depthKm,
+            time: rawTime || '--:--',
+            x: originPos ? originPos.x : null,
+            y: originPos ? originPos.y : null,
+            points: compactPoints,
+        });
+    }
+
+    if (Date.now() < testOverrideUntilMs) {
+        recomputeSignature();
+        return;
+    }
 
     const isFresh =
         Array.isArray(item.points) &&
@@ -412,7 +465,7 @@ function ingestP2p551(item, sourceLabel) {
             unmatchedPointsCount: unmatched,
             tier: 'free-p2p-551',
         };
-        console.log(`[P2P-551:${sourceLabel}] ${epicenter} (${hypo.latitude},${hypo.longitude}) matched=${matched}`);
+        console.log(`[P2P-551:${sourceLabel}] ${epicenter} matched=${matched}`);
     } else {
         clearLatestEEW();
     }
@@ -421,15 +474,15 @@ function ingestP2p551(item, sourceLabel) {
 }
 
 async function pollP2pOnce() {
-    if (Date.now() < testOverrideUntilMs) return;
     try {
-        const res = await axios.get('https://api.p2pquake.net/v2/history?codes=551&limit=1', {
+        const res = await axios.get(`https://api.p2pquake.net/v2/history?codes=551&limit=${MAX_HISTORY_ITEMS}`, {
             timeout: 8000,
             headers: { 'User-Agent': 'IQuake-Free-Relay/1.0' },
         });
         const list = Array.isArray(res.data) ? res.data : [];
-        if (list[0]) {
-            ingestP2p551(list[0], 'poll');
+        // 古い順に投入して最新が先頭に来るようにする
+        for (let i = list.length - 1; i >= 0; i--) {
+            ingestP2p551(list[i], 'poll');
         }
     } catch (err) {
         console.error('[P2P-POLL]', err.message);
@@ -475,6 +528,7 @@ app.get('/', (req, res) => {
         ok: true,
         tier: 'free-p2p-551',
         stationsLoaded: stations.length,
+        historyCount: recentHistory.length,
         signature: currentSignature,
         eew: latestEEW,
     });
@@ -490,11 +544,11 @@ app.get('/api/stations', (req, res) => {
     res.json({
         signature: currentSignature,
         eew: latestEEW,
+        history: recentHistory,
         stations: list,
     });
 });
 
-// 任意の震源座標・震度でシミュレーション確認（例: /api/test-quake?epicenter=紀伊水道&lat=33.8&lon=135.1&scale=45&magnitude=6.1&report=第12報）
 app.get('/api/test-quake', (req, res) => {
     if (!ALLOW_TEST_ENDPOINTS) return res.status(403).json({ ok: false });
 
