@@ -206,6 +206,7 @@ loadStationsCsv();
 // 4. リアルタイム震度状態管理（履歴フォールバックなし）
 // ==========================================
 let activeLiveEvent = null; // { id, timeMs, timeIso, epicenter, intensity, magnitude, type, points }
+let testOverrideUntilMs = 0;
 
 let latestEEW = {
     type: "Forecast",
@@ -361,6 +362,7 @@ function applyExactLivePoints(points, eventTimeIso) {
 }
 
 function ingestRealtimeItem(item, sourceLabel) {
+    if (Date.now() < testOverrideUntilMs) return;
     if (!item || typeof item !== 'object') return;
 
     const issueType = (item.issue && item.issue.type === "EmergencyWarning") ? "Warning" : "Forecast";
@@ -430,6 +432,7 @@ function ingestRealtimeItem(item, sourceLabel) {
 }
 
 async function pollLatestOnce() {
+    if (Date.now() < testOverrideUntilMs) return;
     const url = 'https://api.p2pquake.net/v2/history?codes=551&limit=1';
     try {
         const response = await axios.get(url, {
@@ -501,7 +504,7 @@ function startRealtimeWebSocket() {
 }
 
 setInterval(() => {
-    if (activeLiveEvent && (Date.now() - activeLiveEvent.timeMs) > REALTIME_POINT_MAX_AGE_MS) {
+    if (Date.now() >= testOverrideUntilMs && activeLiveEvent && (Date.now() - activeLiveEvent.timeMs) > REALTIME_POINT_MAX_AGE_MS) {
         activeLiveEvent = null;
         resetStationScales();
         latestEEW.isLivePoints = false;
@@ -543,6 +546,48 @@ app.get('/api/stations', (req, res) => {
 app.get('/api/eew', (req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.json(latestEEW);
+});
+
+// テスト用: 指定秒数だけ観測点に震度色を強制反映（?scale=50&count=50&seconds=60）
+app.get('/api/test-quake', (req, res) => {
+    const scale = Number(req.query.scale || 50);
+    const count = Math.max(1, Math.min(stations.length, Number(req.query.count || 50)));
+    const seconds = Math.max(10, Math.min(300, Number(req.query.seconds || 60)));
+
+    resetStationScales();
+    let applied = 0;
+    for (let i = 0; i < stations.length && applied < count; i++) {
+        if (stations[i].inactive) continue;
+        stations[i].scale = scale;
+        stations[i].updatedAt = new Date().toISOString();
+        syncStationColor(stations[i]);
+        applied++;
+    }
+
+    testOverrideUntilMs = Date.now() + seconds * 1000;
+    latestEEW = {
+        type: scale >= 50 ? "Warning" : "Forecast",
+        epicenter: "テスト震源",
+        intensity: convertScaleToString(scale),
+        magnitude: "6.2",
+        time: new Date().toISOString(),
+        sourceEventTime: new Date().toISOString(),
+        isLivePoints: true,
+        activePointsCount: applied,
+        matchedStationsCount: applied,
+        streamMode: "test-override"
+    };
+
+    res.json({ ok: true, applied, scale, seconds });
+});
+
+app.get('/api/test-clear', (req, res) => {
+    testOverrideUntilMs = 0;
+    resetStationScales();
+    latestEEW.isLivePoints = false;
+    latestEEW.activePointsCount = 0;
+    latestEEW.matchedStationsCount = 0;
+    res.json({ ok: true });
 });
 
 app.listen(PORT, () => {
