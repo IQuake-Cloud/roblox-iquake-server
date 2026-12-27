@@ -3,6 +3,7 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const iconv = require('iconv-lite');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -11,6 +12,13 @@ const REALTIME_POINT_MAX_AGE_MS = Number(process.env.REALTIME_POINT_MAX_AGE_MS |
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || 6000);
 const ALLOW_TEST_ENDPOINTS = process.env.ALLOW_TEST_ENDPOINTS !== 'false';
 const MAX_HISTORY_ITEMS = 10;
+
+// 利用条件を確認済みのリアルタイム震度JSON配信先がある場合のみ設定する。
+// 想定形式: { updatedAt: ISO文字列, stations: [{ network, code, intensity }] }
+const REALTIME_INTENSITY_FEED_URL = process.env.REALTIME_INTENSITY_FEED_URL || '';
+const REALTIME_INTENSITY_POLL_MS = Number(process.env.REALTIME_INTENSITY_POLL_MS || 5000);
+const REALTIME_INTENSITY_MAX_AGE_MS = Number(process.env.REALTIME_INTENSITY_MAX_AGE_MS || 30000);
+let realtimeIntensityStatus = { available: false, source: null, updatedAt: null, lastAttemptAt: null, error: '配信元未設定' };
 
 app.use(express.json({ limit: '2mb' }));
 
@@ -149,7 +157,9 @@ function loadStationsCsv() {
         return;
     }
 
-    const lines = fs.readFileSync(csvPath, 'utf8').split(/\r?\n/);
+    // stations.csv はCP932（Shift-JIS系）なので文字化けしないように読む
+    const csvText = iconv.decode(fs.readFileSync(csvPath), 'cp932');
+    const lines = csvText.split(/\r?\n/);
     for (const line of lines) {
         if (!line.trim() || line.startsWith('#')) continue;
         const cols = line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
@@ -183,6 +193,8 @@ function loadStationsCsv() {
             y: pos.y,
             scale: 0,
             measuredScale: null,
+            realtimeIntensity: null,
+            realtimeIntensityUpdatedAt: null,
             sourceType: 'none',
             colorRgb: { ...initRgb },
             colorHex: rgbToHex(initRgb),
@@ -520,6 +532,62 @@ setInterval(() => {
 pollP2pOnce();
 startP2pWebSocket();
 
+
+
+// ==========================================
+// 4.5 利用条件を確認済みのリアルタイム震度JSONフィード
+// ==========================================
+// このサーバーは画像解析・画面スクレイピングを行わない。
+// 配信元の利用条件で取得・再配信が認められた数値JSONのみ受け付ける。
+const stationByNetworkAndCode = new Map();
+function rebuildStationCodeIndex() {
+    stationByNetworkAndCode.clear();
+    for (const st of stations) stationByNetworkAndCode.set(`${st.network}:${st.code}`, st);
+}
+rebuildStationCodeIndex();
+
+async function pollRealtimeIntensityFeed() {
+    if (!REALTIME_INTENSITY_FEED_URL) {
+        realtimeIntensityStatus = { ...realtimeIntensityStatus, available: false, error: 'REALTIME_INTENSITY_FEED_URL が未設定です', lastAttemptAt: new Date().toISOString() };
+        return;
+    }
+    const attemptedAt = new Date().toISOString();
+    try {
+        const response = await axios.get(REALTIME_INTENSITY_FEED_URL, {
+            timeout: 8000,
+            headers: { 'Accept': 'application/json', 'User-Agent': 'IQuake-Free-Relay/1.0' }
+        });
+        const body = response.data;
+        if (!body || !Array.isArray(body.stations)) throw new Error('JSON形式が不正です。stations配列が必要です');
+        let accepted = 0;
+        const updatedAt = body.updatedAt || new Date().toISOString();
+        for (const point of body.stations) {
+            if (!point || !point.network || !point.code) continue;
+            const value = Number(point.intensity);
+            if (!Number.isFinite(value) || value < -2 || value > 8) continue;
+            const st = stationByNetworkAndCode.get(`${point.network}:${point.code}`);
+            if (!st || st.inactive) continue;
+            st.realtimeIntensity = value;
+            st.realtimeIntensityUpdatedAt = updatedAt;
+            accepted++;
+        }
+        realtimeIntensityStatus = {
+            available: accepted > 0,
+            source: 'configured-json-feed',
+            updatedAt,
+            lastAttemptAt: attemptedAt,
+            acceptedStations: accepted,
+            error: accepted ? null : '有効な観測点データがありません'
+        };
+    } catch (err) {
+        realtimeIntensityStatus = { ...realtimeIntensityStatus, available: false, lastAttemptAt: attemptedAt, error: err.message };
+        console.error('[REALTIME-INTENSITY]', err.message);
+    }
+}
+
+setInterval(pollRealtimeIntensityFeed, Math.max(1000, REALTIME_INTENSITY_POLL_MS));
+pollRealtimeIntensityFeed();
+
 // ==========================================
 // 5. HTTP エンドポイント
 // ==========================================
@@ -528,10 +596,18 @@ app.get('/', (req, res) => {
         ok: true,
         tier: 'free-p2p-551',
         stationsLoaded: stations.length,
+        realtimeIntensity: realtimeIntensityStatus,
         historyCount: recentHistory.length,
         signature: currentSignature,
         eew: latestEEW,
     });
+});
+
+app.get('/api/realtime-intensity', (req, res) => {
+    const now = Date.now();
+    const list = stations.filter((st) => !st.inactive && st.realtimeIntensity !== null && st.realtimeIntensityUpdatedAt && (now - Date.parse(st.realtimeIntensityUpdatedAt)) <= REALTIME_INTENSITY_MAX_AGE_MS)
+        .map((st) => ({ network: st.network, code: st.code, name: st.name, pref: st.pref, latitude: st.lat, longitude: st.lon, x: st.x, y: st.y, intensity: st.realtimeIntensity, updatedAt: st.realtimeIntensityUpdatedAt }));
+    res.json({ ok: true, status: realtimeIntensityStatus, count: list.length, stations: list });
 });
 
 app.get('/api/stations', (req, res) => {
@@ -545,6 +621,7 @@ app.get('/api/stations', (req, res) => {
         signature: currentSignature,
         eew: latestEEW,
         history: recentHistory,
+        realtimeIntensity: realtimeIntensityStatus,
         stations: list,
     });
 });
