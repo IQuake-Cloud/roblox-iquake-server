@@ -15,7 +15,7 @@ const MAX_HISTORY_ITEMS = 10;
 
 // 利用条件を確認済みのリアルタイム震度JSON配信先がある場合のみ設定する。
 // 想定形式: { updatedAt: ISO文字列, stations: [{ network, code, intensity }] }
-const REALTIME_INTENSITY_FEED_URL = process.env.REALTIME_INTENSITY_FEED_URL || '';
+const REALTIME_INTENSITY_FEED_URL = process.env.REALTIME_INTENSITY_FEED_URL || 'http://127.0.0.1:3100/api/realtime-intensity';
 const REALTIME_INTENSITY_POLL_MS = Number(process.env.REALTIME_INTENSITY_POLL_MS || 5000);
 const REALTIME_INTENSITY_MAX_AGE_MS = Number(process.env.REALTIME_INTENSITY_MAX_AGE_MS || 30000);
 let realtimeIntensityStatus = { available: false, source: null, updatedAt: null, lastAttemptAt: null, error: '配信元未設定' };
