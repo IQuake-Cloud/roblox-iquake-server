@@ -1,3 +1,4 @@
+
 const express = require('express');
 const axios = require('axios');
 const fs = require('fs');
@@ -15,12 +16,62 @@ const MAX_HISTORY_ITEMS = 10;
 
 // 利用条件を確認済みのリアルタイム震度JSON配信先がある場合のみ設定する。
 // 想定形式: { updatedAt: ISO文字列, stations: [{ network, code, intensity }] }
-const REALTIME_INTENSITY_FEED_URL = process.env.REALTIME_INTENSITY_FEED_URL || '';
+const REALTIME_INTENSITY_FEED_URL = process.env.REALTIME_INTENSITY_FEED_URL || 'http://127.0.0.1:3100/api/realtime-intensity';
 const REALTIME_INTENSITY_POLL_MS = Number(process.env.REALTIME_INTENSITY_POLL_MS || 5000);
 const REALTIME_INTENSITY_MAX_AGE_MS = Number(process.env.REALTIME_INTENSITY_MAX_AGE_MS || 30000);
 let realtimeIntensityStatus = { available: false, source: null, updatedAt: null, lastAttemptAt: null, error: '配信元未設定' };
 
 app.use(express.json({ limit: '2mb' }));
+
+// ==========================================
+// 日本地図データ配信
+// ==========================================
+
+const MAP_DATA_DIR = path.join(__dirname, 'output');
+const MAP_MANIFEST_PATH = path.join(MAP_DATA_DIR, 'manifest.json');
+
+// 地図データフォルダの確認
+if (fs.existsSync(MAP_MANIFEST_PATH)) {
+    console.log('[MAP] 地図データを確認しました');
+} else {
+    console.warn('[MAP] manifest.json が見つかりません:', MAP_MANIFEST_PATH);
+}
+
+// 地図JSONファイル配信
+app.use('/map-data', express.static(MAP_DATA_DIR, {
+    maxAge: '1h',
+    etag: true,
+    index: false,
+}));
+
+// 地図データ情報確認API
+app.get('/api/map-info', (req, res) => {
+    if (!fs.existsSync(MAP_MANIFEST_PATH)) {
+        return res.status(404).json({
+            ok: false,
+            error: '地図データが見つかりません',
+            directory: MAP_DATA_DIR,
+        });
+    }
+
+    try {
+        const manifest = JSON.parse(
+            fs.readFileSync(MAP_MANIFEST_PATH, 'utf8')
+        );
+
+        res.json({
+            ok: true,
+            manifest,
+        });
+    } catch (error) {
+        console.error('[MAP] manifest読み込みエラー:', error.message);
+
+        res.status(500).json({
+            ok: false,
+            error: 'manifest.json の読み込みに失敗しました',
+        });
+    }
+});
 
 process.on('uncaughtException', (err) => {
     console.error('【uncaughtException】', err && err.stack ? err.stack : err);
@@ -531,8 +582,6 @@ setInterval(() => {
 
 pollP2pOnce();
 startP2pWebSocket();
-
-
 
 // ==========================================
 // 4.5 利用条件を確認済みのリアルタイム震度JSONフィード
